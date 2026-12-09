@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "packages": {
+    "route_turtle": {
+      "description": "pocket-taught route turtle and its pocket remote",
+      "note": "run route_turtle on the turtle, route_remote on the pocket",
+      "files": [
+        "route_remote.lua",
+        "route_turtle.lua",
+        "src/lib/config.lua",
+        "src/lib/modem_rpc.lua",
+        "src/lib/pocket_ui.lua",
+        "src/lib/remote_app.lua",
+        "src/lib/remote_compose.lua",
+        "src/lib/remote_forms.lua",
+        "src/lib/remote_inputs.lua",
+        "src/lib/remote_jobs.lua",
+        "src/lib/remote_record.lua",
+        "src/lib/remote_recover.lua",
+        "src/lib/route_blocks.lua",
+        "src/lib/route_blueprint.lua",
+        "src/lib/route_call.lua",
+        "src/lib/route_client.lua",
+        "src/lib/route_cond.lua",
+        "src/lib/route_fuel.lua",
+        "src/lib/route_inputs.lua",
+        "src/lib/route_job.lua",
+        "src/lib/route_joblog.lua",
+        "src/lib/route_jobstate.lua",
+        "src/lib/route_library.lua",
+        "src/lib/route_libstore.lua",
+        "src/lib/route_log.lua",
+        "src/lib/route_map.lua",
+        "src/lib/route_path.lua",
+        "src/lib/route_pose.lua",
+        "src/lib/route_proto.lua",
+        "src/lib/route_recorder.lua",
+        "src/lib/route_recovery.lua",
+        "src/lib/route_results.lua",
+        "src/lib/route_service.lua",
+        "src/lib/route_shape_move.lua",
+        "src/lib/route_shapes.lua",
+        "src/lib/route_steps.lua",
+        "src/lib/route_supply.lua",
+        "src/lib/route_travel.lua",
+        "src/lib/route_util.lua",
+        "src/lib/route_vein.lua",
+        "src/lib/state.lua",
+        "src/lib/state_stream.lua"
+      ]
+    },
+    "storage_crafter": {
+      "description": "crafting turtles for vault",
+      "note": "on the turtle run storage_crafter; on the storage computer also install vault and run vault",
+      "files": [
+        "storage_crafter.lua",
+        "storage_crafter/craft_jobs.lua",
+        "storage_crafter/craft_layout.lua",
+        "storage_crafter/craft_planner.lua",
+        "storage_crafter/craft_teach.lua",
+        "storage_crafter/crafter.lua",
+        "storage_crafter/crafter_protocol.lua",
+        "storage_crafter/crafter_turtle.lua",
+        "storage_crafter/recipes.lua",
+        "storage_crafter/vault_extension.lua"
+      ]
+    },
+    "vault": {
+      "description": "storage program for the CC Storage Terminal mod",
+      "note": "run vault",
+      "files": [
+        "vault.lua",
+        "vault/extensions.lua",
+        "vault/main.lua"
+      ]
+    }
+  }
+}
