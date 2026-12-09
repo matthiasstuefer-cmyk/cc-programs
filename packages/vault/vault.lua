@@ -1,6 +1,6 @@
 -- program: vault
 -- target: computer
--- usage: vault [update]
+-- usage: vault [install [force] | update]
 -- requires: storage_terminal peripheral and inventory peripherals (chests) on a wired modem network
 --
 -- The full storage program: everything the ROM storage_demo does, plus per-player pins, a config
@@ -22,8 +22,40 @@ local function installer(...)
   end
 end
 
-if args[1] == "update" then
+-- "vault install" writes a startup.lua that runs vault after every reboot. A startup.lua this
+-- program did not write (its first line is not the mark) is kept unless "install force" is given.
+local STARTUP_FILE = "startup.lua"
+local STARTUP_MARK = "-- vault startup"
+
+local function installStartup(force)
+  if fs.exists(STARTUP_FILE) then
+    local handle = fs.open(STARTUP_FILE, "r")
+    local text = handle and handle.readAll() or ""
+    if handle then handle.close() end
+    if text:sub(1, #STARTUP_MARK + 1) ~= STARTUP_MARK .. "\n" and not force then
+      print("startup.lua already exists and was not written by vault.")
+      print("Keep it, or replace it with: vault install force")
+      return
+    end
+  end
+  local handle = fs.open(STARTUP_FILE, "w")
+  if not handle then
+    print("Cannot write startup.lua")
+    return
+  end
+  handle.write(STARTUP_MARK .. "\nshell.run(\"vault\")\n")
+  handle.close()
+  print("Installed startup.lua: vault starts after every reboot.")
+end
+
+if args[1] == "install" then
+  installStartup(args[2] == "force")
+  return
+elseif args[1] == "update" then
   installer("vault")
+  return
+elseif args[1] ~= nil then
+  print("Usage: vault [install [force] | update]")
   return
 end
 installer("check", "vault")

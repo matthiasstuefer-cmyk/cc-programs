@@ -53,7 +53,7 @@
     "storage_crafter": {
       "description": "crafting turtles for vault",
       "note": "on the turtle run storage_crafter; on the storage computer also install vault and run vault",
-      "version": "dea0e8cfc508",
+      "version": "c26532444c24",
       "files": [
         "storage_crafter.lua",
         "storage_crafter/craft_jobs.lua",
@@ -70,7 +70,7 @@
     "vault": {
       "description": "storage program for the CC Storage Terminal mod",
       "note": "run vault",
-      "version": "cb606b6b525f",
+      "version": "073533ee6251",
       "files": [
         "vault.lua",
         "vault/extensions.lua",

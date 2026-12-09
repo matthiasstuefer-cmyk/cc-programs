@@ -1,6 +1,6 @@
 -- program: storage_crafter
 -- target: turtle
--- usage: storage_crafter [update]
+-- usage: storage_crafter [install [force] | update]
 -- requires: crafting turtle on the same wired modem network as the storage terminal computer
 --
 -- Lets the storage terminal computer use this turtle as a crafter. The turtle answers hello,
@@ -25,16 +25,49 @@ local function installer(...)
   end
 end
 
+-- "storage_crafter install" writes a startup.lua that runs storage_crafter after every reboot. A startup.lua this
+-- program did not write (its first line is not the mark) is kept unless "install force" is given.
+local STARTUP_FILE = "startup.lua"
+local STARTUP_MARK = "-- storage_crafter startup"
+
+local function installStartup(force)
+  if fs.exists(STARTUP_FILE) then
+    local handle = fs.open(STARTUP_FILE, "r")
+    local text = handle and handle.readAll() or ""
+    if handle then handle.close() end
+    if text:sub(1, #STARTUP_MARK + 1) ~= STARTUP_MARK .. "\n" and not force then
+      print("startup.lua already exists and was not written by storage_crafter.")
+      print("Keep it, or replace it with: storage_crafter install force")
+      return
+    end
+  end
+  local handle = fs.open(STARTUP_FILE, "w")
+  if not handle then
+    print("Cannot write startup.lua")
+    return
+  end
+  handle.write(STARTUP_MARK .. "\nshell.run(\"storage_crafter\")\n")
+  handle.close()
+  print("Installed startup.lua: storage_crafter starts after every reboot.")
+end
+
 if args[1] == "update" then
   installer("storage_crafter")
   return
 end
-installer("check", "storage_crafter")
 
 if type(turtle) ~= "table" or type(turtle.craft) ~= "function" then
   print("This program needs a crafting turtle.")
   return
 end
+if args[1] == "install" then
+  installStartup(args[2] == "force")
+  return
+elseif args[1] ~= nil then
+  print("Usage: storage_crafter [install [force] | update]")
+  return
+end
+installer("check", "storage_crafter")
 
 local modem = peripheral.find("modem", function(_, m) return not m.isWireless() end)
 if not modem then
