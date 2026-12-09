@@ -1,6 +1,6 @@
 -- program: storage_crafter
 -- target: turtle
--- usage: storage_crafter
+-- usage: storage_crafter [update]
 -- requires: crafting turtle on the same wired modem network as the storage terminal computer
 --
 -- Lets the storage terminal computer use this turtle as a crafter. The turtle answers hello,
@@ -12,6 +12,24 @@ local protocol = require("storage_crafter.crafter_protocol")
 local crafter = require("storage_crafter.crafter_turtle")
 
 local CONFIG_PATH = "/.storage_crafter.dat"
+
+local args = { ... }
+-- Updates (see the installer): "storage_crafter update" reinstalls the package from GitHub; every start
+-- checks once whether a newer version is published (one line if so, nothing when offline).
+-- Without /install.lua (a package copied in by hand) the check says nothing; update says how to get it.
+local function installer(...)
+  if fs.exists("/install.lua") then
+    shell.run("/install.lua", ...)
+  elseif ... ~= "check" then
+    print("No installer here; get it with: wget run https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/install.lua")
+  end
+end
+
+if args[1] == "update" then
+  installer("storage_crafter")
+  return
+end
+installer("check", "storage_crafter")
 
 if type(turtle) ~= "table" or type(turtle.craft) ~= "function" then
   print("This program needs a crafting turtle.")

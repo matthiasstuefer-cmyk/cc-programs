@@ -4,6 +4,7 @@
     "route_turtle": {
       "description": "pocket-taught route turtle and its pocket remote",
       "note": "run route_turtle on the turtle, route_remote on the pocket",
+      "version": "cf37e3770651",
       "files": [
         "route_remote.lua",
         "route_turtle.lua",
@@ -52,6 +53,7 @@
     "storage_crafter": {
       "description": "crafting turtles for vault",
       "note": "on the turtle run storage_crafter; on the storage computer also install vault and run vault",
+      "version": "dea0e8cfc508",
       "files": [
         "storage_crafter.lua",
         "storage_crafter/craft_jobs.lua",
@@ -68,6 +70,7 @@
     "vault": {
       "description": "storage program for the CC Storage Terminal mod",
       "note": "run vault",
+      "version": "cb606b6b525f",
       "files": [
         "vault.lua",
         "vault/extensions.lua",

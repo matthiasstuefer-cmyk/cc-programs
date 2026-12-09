@@ -1,18 +1,22 @@
 -- program: install
 -- target: computer | turtle | pocket
--- usage: install <package> [package...] | install list
+-- usage: install [package...] | install all | install list | install check <package>
 -- requires: the http API (on by default)
 --
 -- Installs Shaka's programs from the public dist repo on GitHub onto this computer's root, the way
--- `npm run pack` lays them out. First time: wget run <base>install.lua <package>. Afterwards
--- `install <package>` updates it (this file updates itself too). Every file of a package is
--- downloaded before any is written, so a failed download leaves the old install as it was. Files a
+-- `npm run pack` lays them out. First time: wget run <base>install.lua. Without arguments it shows a
+-- checklist of every package (installed ones ticked, so Enter updates them); `install all` installs
+-- every package, `install <package>` just those named. It keeps a copy of itself in the root.
+-- `install check <package>` is what the programs run at startup: one line when the index has a
+-- newer version than the one installed here, else (also offline) nothing. Every file of a package
+-- is downloaded before any is written, so a failed download leaves the old install as it was. Files a
 -- previous install of the package wrote but the new one no longer has are deleted; files nobody
 -- installed (config, saved data) are never touched. GitHub's raw files can lag a push by a few
 -- minutes.
 
 local BASE = "https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/" -- filled in by `npm run dist`
-local STATE_PATH = "/.install.dat" -- { version = 1, packages = { [name] = { files = { path, ... } } } }
+local STATE_PATH = "/.install.dat" -- { version = 1, packages = { [name] = { files = { path, ... }, version } } }
+local CHECK_TIMEOUT = 3 -- seconds the startup check may hold a program up
 local STATE_VERSION = 1
 
 local args = { ... }
@@ -22,8 +26,9 @@ local function fail(message)
   error() -- ends the program without a traceback
 end
 
-local function get(path)
-  local response, err = http.get(BASE .. path, nil, true)
+-- timeout: seconds, or nil for CC's default.
+local function get(path, timeout)
+  local response, err = http.get({ url = BASE .. path, binary = true, timeout = timeout })
   if not response then
     return nil, err or "no response"
   end
@@ -45,7 +50,8 @@ local function safePath(path)
   return combined
 end
 
-local function loadState()
+-- Returns the state, or nil and why it cannot be read.
+local function readState()
   if not fs.exists(STATE_PATH) then
     return { version = STATE_VERSION, packages = {} }
   end
@@ -53,9 +59,15 @@ local function loadState()
   local data = textutils.unserialize(handle.readAll() or "")
   handle.close()
   if type(data) ~= "table" or data.version ~= STATE_VERSION or type(data.packages) ~= "table" then
-    fail(STATE_PATH .. " is unreadable or from a newer installer; delete it to start over")
+    return nil, STATE_PATH .. " is unreadable or from a newer installer; delete it to start over"
   end
   return data
+end
+
+local function loadState()
+  local state, err = readState()
+  if not state then fail(err) end
+  return state
 end
 
 local function saveState(state)
@@ -65,14 +77,40 @@ local function saveState(state)
   handle.close()
 end
 
-local function loadIndex()
-  local body, err = get("index.json")
-  if not body then fail("Cannot load the package index (" .. err .. ")") end
+-- Returns the index, or nil and why it cannot be loaded.
+local function readIndex(timeout)
+  local body, err = get("index.json", timeout)
+  if not body then return nil, "Cannot load the package index (" .. err .. ")" end
   local index = textutils.unserializeJSON(body)
   if type(index) ~= "table" or index.version ~= 1 or type(index.packages) ~= "table" then
-    fail("The package index is not one this installer understands; run it again with wget run")
+    return nil, "The package index is not one this installer understands; run it again with wget run"
   end
   return index
+end
+
+local function loadIndex()
+  local index, err = readIndex()
+  if not index then fail(err) end
+  return index
+end
+
+-- The startup check: never fails and never holds a program up longer than CHECK_TIMEOUT.
+-- Only packages this installer installed are checked (a copied-in package has no version here).
+local function check(names)
+  local state = http and readState()
+  local mine = {}
+  for _, name in ipairs(names) do
+    if state and state.packages[name] then mine[#mine + 1] = name end
+  end
+  if #mine == 0 then return end
+  local index = readIndex(CHECK_TIMEOUT)
+  if not index then return end
+  for _, name in ipairs(mine) do
+    local info = index.packages[name]
+    if type(info) == "table" and info.version ~= nil and info.version ~= state.packages[name].version then
+      print("Update available for " .. name .. ": run install " .. name)
+    end
+  end
 end
 
 local function writeFile(path, content)
@@ -96,6 +134,59 @@ local function list(index, state)
     local info = index.packages[name]
     local mark = state.packages[name] and " (installed)" or ""
     print(name .. mark .. ": " .. tostring(info.description or ""))
+  end
+end
+
+-- The checklist: returns the ticked package names, or nil when the player quits. Fits a pocket
+-- computer (26x20) and a turtle (39x13); the list scrolls when it is longer than the screen.
+local function choose(index, state)
+  local names = sortedNames(index.packages)
+  local ticked = {}
+  for _, name in ipairs(names) do ticked[name] = state.packages[name] ~= nil end
+  local cursor, top = 1, 1
+  local width, height = term.getSize()
+  local rows = math.max(1, height - 4) -- title, description and two help lines
+  local color = term.isColor()
+  local function line(y, text, fg)
+    term.setCursorPos(1, y)
+    if color then term.setTextColor(fg or colors.white) end
+    term.write(string.sub(text, 1, width))
+  end
+  while true do
+    if cursor < top then top = cursor elseif cursor >= top + rows then top = cursor - rows + 1 end
+    term.setBackgroundColor(colors.black)
+    term.clear()
+    line(1, "Install or update:", colors.yellow)
+    for i = top, math.min(#names, top + rows - 1) do
+      local name = names[i]
+      local text = (i == cursor and ">" or " ") .. (ticked[name] and "[x] " or "[ ] ") .. name
+        .. (state.packages[name] and " *" or "")
+      line(1 + i - top + 1, text, i == cursor and colors.white or colors.lightGray)
+    end
+    line(height - 2, tostring(index.packages[names[cursor]].description or ""), colors.gray)
+    line(height - 1, "Space tick  A all  * installed", colors.gray)
+    line(height, "Enter install  Q quit", colors.gray)
+    local _, key = os.pullEvent("key")
+    if key == keys.up then
+      cursor = cursor > 1 and cursor - 1 or #names
+    elseif key == keys.down then
+      cursor = cursor < #names and cursor + 1 or 1
+    elseif key == keys.space then
+      ticked[names[cursor]] = not ticked[names[cursor]]
+    elseif key == keys.a then
+      for _, name in ipairs(names) do ticked[name] = true end
+    elseif key == keys.enter or key == keys.q then
+      sleep(0) -- drops the char event of q, so it is not typed into the shell afterwards
+      term.setTextColor(colors.white)
+      term.clear()
+      term.setCursorPos(1, 1)
+      if key == keys.q then return nil end
+      local picked = {}
+      for _, name in ipairs(names) do
+        if ticked[name] then picked[#picked + 1] = name end
+      end
+      return picked
+    end
   end
 end
 
@@ -131,19 +222,18 @@ local function install(index, state, name)
   end
   local files = {}
   for _, download in ipairs(downloads) do files[#files + 1] = download.path end
-  state.packages[name] = { files = files }
+  state.packages[name] = { files = files, version = info.version }
   saveState(state)
   print("Installed " .. name .. (info.note and (": " .. info.note) or ""))
 end
 
+if args[1] == "check" then
+  check({ select(2, ...) })
+  return
+end
 if not http then
   fail("The http API is off; enable it in the server's computercraft config")
 end
-if #args == 0 then
-  print("Usage: install <package> [package...] | install list")
-  return
-end
-
 local index = loadIndex()
 local state = loadState()
 if args[1] == "list" then
@@ -151,10 +241,22 @@ if args[1] == "list" then
   return
 end
 
--- Keep this installer current, so `install <package>` works later without wget.
+local names = args
+if #args == 0 then
+  names = choose(index, state)
+  if not names then return end
+  if #names == 0 then
+    print("Nothing ticked, nothing installed")
+    return
+  end
+elseif args[1] == "all" then
+  names = sortedNames(index.packages)
+end
+
+-- Keep this installer current, so `install` works later without wget.
 local self = get("install.lua")
 if self then writeFile("install.lua", self) end
 
-for _, name in ipairs(args) do
+for _, name in ipairs(names) do
   install(index, state, name)
 end

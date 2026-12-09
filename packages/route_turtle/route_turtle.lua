@@ -1,6 +1,6 @@
 -- program: route_turtle
 -- target: turtle
--- usage: route_turtle [install [force]]
+-- usage: route_turtle [install [force] | update]
 -- requires: wireless or ender modem, fuel
 -- Route turtle service: runs taught jobs and recording commands for paired pockets and
 -- computers over route.v1. "install" writes a startup.lua that starts it after a reboot.
@@ -24,6 +24,17 @@ local STARTUP_MARK = "-- route_turtle startup"
 local GPS_TIMEOUT = 2
 
 local args = { ... }
+
+-- Updates (see the installer): "route_turtle update" reinstalls the package from GitHub; every start
+-- checks once whether a newer version is published (one line if so, nothing when offline).
+-- Without /install.lua (a package copied in by hand) the check says nothing; update says how to get it.
+local function installer(...)
+  if fs.exists("/install.lua") then
+    shell.run("/install.lua", ...)
+  elseif ... ~= "check" then
+    print("No installer here; get it with: wget run https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/install.lua")
+  end
+end
 
 local SETUP_ERRORS = {
   no_landmark = "there is no block there to use as the landmark",
@@ -255,6 +266,10 @@ end
 -- Main --------------------------------------------------------------------------------
 
 local function main()
+  if args[1] == "update" then
+    installer("route_turtle")
+    return
+  end
   if type(turtle) ~= "table" then
     print("route_turtle runs on a turtle: no turtle API found.")
     return
@@ -263,9 +278,10 @@ local function main()
     install(args[2] == "force")
     return
   elseif args[1] ~= nil then
-    print("Usage: route_turtle [install [force]]")
+    print("Usage: route_turtle [install [force] | update]")
     return
   end
+  installer("check", "route_turtle")
   local modem = findModem()
   if not modem then
     print("route_turtle needs a wireless or ender modem attached.")

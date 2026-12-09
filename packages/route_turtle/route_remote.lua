@@ -1,6 +1,6 @@
 -- program: route_remote
 -- target: pocket
--- usage: route_remote
+-- usage: route_remote [update]
 -- requires: wireless or ender modem
 -- Pocket remote for route turtles: pair with a turtle, watch its status, run and compose
 -- jobs and programs, record by driving, answer its questions and recover a lost turtle.
@@ -15,6 +15,18 @@ local remote_compose = require("src.lib.remote_compose")
 local remote_jobs = require("src.lib.remote_jobs")
 local remote_record = require("src.lib.remote_record")
 local remote_recover = require("src.lib.remote_recover")
+
+local args = { ... }
+-- Updates (see the installer): "route_remote update" reinstalls the package from GitHub; every start
+-- checks once whether a newer version is published (one line if so, nothing when offline).
+-- Without /install.lua (a package copied in by hand) the check says nothing; update says how to get it.
+local function installer(...)
+  if fs.exists("/install.lua") then
+    shell.run("/install.lua", ...)
+  elseif ... ~= "check" then
+    print("No installer here; get it with: wget run https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/install.lua")
+  end
+end
 
 local CLIENT_FILE = "state/route/client.dat"
 local POLL_SECS = 2
@@ -299,6 +311,12 @@ local function main()
     error(err, 0)
   end
 end
+
+if args[1] == "update" then
+  installer("route_turtle")
+  return
+end
+installer("check", "route_turtle")
 
 local ok, err = pcall(main)
 if not ok then
