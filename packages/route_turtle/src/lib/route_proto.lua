@@ -9,13 +9,13 @@
 -- matching ack (the client is a simple blocking API; nothing is queued).
 -- Dedup memory (last 64 ids per paired sender; one global LRU of 32 for
 -- unpaired pair/status) and the pending queue live in RAM;
--- pairing and the id counter are persisted through src.lib.state.
+-- pairing and the id counter are persisted through turtle_lib.state.
 -- Pending queue: messages that arrive while `request` waits for its ack (done,
 -- failed, progress, ask, ...) are kept, at most 16, oldest dropped first, and
 -- handed out by ep:receive before it reads the network again. Stale acks are
 -- not queued.
 
-local state = require("src.lib.state")
+local state = require("turtle_lib.state")
 
 local M = {}
 

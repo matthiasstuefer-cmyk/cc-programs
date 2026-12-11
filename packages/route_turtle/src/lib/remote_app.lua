@@ -1,7 +1,7 @@
 -- Pocket remote core: the paired turtle list, requests with readable errors, the event
 -- pump the screens read from, and cleaning of turtle replies before anything is drawn.
 --
--- One coroutine: screens wait in app:pull() (through pocket_ui), which hands out key and
+-- One coroutine: screens wait in app:pull() (through ui_lib.widgets), which hands out key and
 -- timer events and handles route.v1 messages itself: messages queued by the endpoint
 -- during a request first (ep:receive drains that queue), then rednet_message events.
 -- An `ask` from a turtle opens the Answer screen at once (app.onAsk), whatever screen is
@@ -9,10 +9,10 @@
 --
 -- Every reply field is untrusted: clean* functions keep only fields of the right type,
 -- with strings cut and control characters replaced.
-local pocket_ui = require("src.lib.pocket_ui")
+local widgets = require("ui_lib.widgets")
 local route_proto = require("src.lib.route_proto")
 local route_util = require("src.lib.route_util")
-local state = require("src.lib.state")
+local state = require("turtle_lib.state")
 
 local M = {}
 M.STATE_FILE = "state/route/remote.dat"
@@ -113,6 +113,18 @@ function M.resultText(r)
     text = text .. " (" .. r.detail .. ")"
   end
   return text
+end
+
+-- Title bar state of the Status screen: a failed last poll is error (an unreachable turtle
+-- never looks fine, whatever status was seen before), no status yet is wait.
+function M.statusState(st, err)
+  if err then
+    return "error"
+  end
+  if not st then
+    return "wait"
+  end
+  return (st.job and "busy") or (st.ask and "wait") or "ok"
 end
 
 -- Status screen lines for a cleaned status.
@@ -228,7 +240,7 @@ function M.new(opts)
     names = {},
   }, App)
   app.data = migrate(state.load(app.statePath, { v = 1, labels = {} }))
-  app.ui = pocket_ui.new(opts.term, { pullEvent = function()
+  app.ui = widgets.new(opts.term, { pullEvent = function()
     return app:pull()
   end })
   return app
@@ -361,12 +373,12 @@ function App:handleAsks()
 end
 
 -- The next event for a screen. Network messages are handled here; a screen then gets
--- pocket_ui.REDRAW so it redraws with what changed.
+-- widgets.REDRAW so it redraws with what changed.
 function App:pull()
   if self.ep:hasPending() then
     self:onNet(self.ep:receive())
     self:handleAsks()
-    return pocket_ui.REDRAW
+    return widgets.REDRAW
   end
   local ev = table.pack(self.rawPull())
   if ev[1] == "rednet_message" then
@@ -374,7 +386,7 @@ function App:pull()
       self:onNet(ev[2], ev[3])
       self:handleAsks()
     end
-    return pocket_ui.REDRAW
+    return widgets.REDRAW
   end
   return table.unpack(ev, 1, ev.n)
 end

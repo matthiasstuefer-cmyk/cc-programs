@@ -1,16 +1,126 @@
 {
   "version": 1,
   "packages": {
+    "ai_lib": {
+      "description": "shared AI message and tool-calling client library",
+      "note": "a library with no program; the installer fetches it with the programs that need it",
+      "version": "a537c254eecf",
+      "files": [
+        "ai_lib/client.lua",
+        "ai_lib/display_text.lua",
+        "ai_lib/message.lua",
+        "ai_lib/transport_ws.lua"
+      ],
+      "library": true
+    },
+    "crop_farm": {
+      "description": "overhead crop farm turtle",
+      "note": "run crop_farm setup, then crop_farm",
+      "version": "2e206af450ea",
+      "files": [
+        "crop_farm.lua",
+        "crop_farm/config.lua",
+        "crop_farm/cores.lua",
+        "crop_farm/depot.lua",
+        "crop_farm/installer.lua",
+        "crop_farm/journal.lua",
+        "crop_farm/main.lua",
+        "crop_farm/nav.lua",
+        "crop_farm/profiles.lua",
+        "crop_farm/qualification.lua",
+        "crop_farm/route.lua",
+        "crop_farm/screen.lua",
+        "crop_farm/service.lua",
+        "crop_farm/setup.lua",
+        "crop_farm/visit.lua"
+      ],
+      "requires": [
+        "turtle_lib",
+        "ui_lib",
+        "net_lib"
+      ]
+    },
+    "dashboard": {
+      "description": "live status board for CC:Tweaked machines",
+      "note": "run dashboard",
+      "version": "a7e602ef3735",
+      "files": [
+        "dashboard.lua",
+        "dashboard/model.lua",
+        "dashboard/screen.lua"
+      ],
+      "requires": [
+        "ui_lib",
+        "net_lib"
+      ]
+    },
+    "net_lib": {
+      "description": "shared rednet status protocol for the programs (message format and validation)",
+      "note": "a library with no program; the installer fetches it with the programs that need it",
+      "version": "ff86e7436a42",
+      "files": [
+        "net_lib/command.lua",
+        "net_lib/env.lua",
+        "net_lib/message.lua",
+        "net_lib/modem.lua",
+        "net_lib/presence.lua",
+        "net_lib/trust.lua",
+        "net_lib/watch.lua"
+      ],
+      "library": true
+    },
+    "ranch": {
+      "description": "livestock ranch turtle",
+      "note": "run ranch to set up and tend one module",
+      "version": "bf7ca9859ad7",
+      "files": [
+        "ranch.lua",
+        "ranch/breed.lua",
+        "ranch/config.lua",
+        "ranch/cores.lua",
+        "ranch/depot.lua",
+        "ranch/installer.lua",
+        "ranch/journal.lua",
+        "ranch/main.lua",
+        "ranch/nav.lua",
+        "ranch/products.lua",
+        "ranch/qualification.lua",
+        "ranch/route.lua",
+        "ranch/screen.lua",
+        "ranch/service.lua",
+        "ranch/setup.lua",
+        "ranch/species.lua"
+      ],
+      "requires": [
+        "turtle_lib",
+        "ui_lib",
+        "net_lib"
+      ]
+    },
+    "remote": {
+      "description": "send commands to paired machines",
+      "note": "run remote",
+      "version": "33698ecbafed",
+      "files": [
+        "remote.lua",
+        "remote/main.lua",
+        "remote/store.lua"
+      ],
+      "requires": [
+        "ui_lib",
+        "net_lib"
+      ]
+    },
     "route_turtle": {
       "description": "pocket-taught route turtle and its pocket remote",
       "note": "run route_turtle on the turtle, route_remote on the pocket",
-      "version": "cf37e3770651",
+      "version": "e8970a936c2a",
       "files": [
         "route_remote.lua",
         "route_turtle.lua",
         "src/lib/config.lua",
+        "src/lib/installer_call.lua",
         "src/lib/modem_rpc.lua",
-        "src/lib/pocket_ui.lua",
         "src/lib/remote_app.lua",
         "src/lib/remote_compose.lua",
         "src/lib/remote_forms.lua",
@@ -22,6 +132,7 @@
         "src/lib/route_blueprint.lua",
         "src/lib/route_call.lua",
         "src/lib/route_client.lua",
+        "src/lib/route_commands.lua",
         "src/lib/route_cond.lua",
         "src/lib/route_fuel.lua",
         "src/lib/route_inputs.lua",
@@ -38,6 +149,7 @@
         "src/lib/route_recorder.lua",
         "src/lib/route_recovery.lua",
         "src/lib/route_results.lua",
+        "src/lib/route_screen.lua",
         "src/lib/route_service.lua",
         "src/lib/route_shape_move.lua",
         "src/lib/route_shapes.lua",
@@ -45,15 +157,42 @@
         "src/lib/route_supply.lua",
         "src/lib/route_travel.lua",
         "src/lib/route_util.lua",
-        "src/lib/route_vein.lua",
-        "src/lib/state.lua",
-        "src/lib/state_stream.lua"
+        "src/lib/route_vein.lua"
+      ],
+      "requires": [
+        "turtle_lib",
+        "ui_lib",
+        "net_lib"
+      ]
+    },
+    "steward": {
+      "description": "AI steward for asking about your base and queuing crafts",
+      "version": "921e928c9ebe",
+      "files": [
+        "steward.lua",
+        "steward/chat_text.lua",
+        "steward/config.lua",
+        "steward/convo.lua",
+        "steward/pocket_proto.lua",
+        "steward/screen.lua",
+        "steward/service.lua",
+        "steward/tools.lua",
+        "steward/vault_client.lua",
+        "steward/vault_extension.lua",
+        "steward/vault_inventories.lua",
+        "steward/vault_proto.lua",
+        "steward_pocket.lua"
+      ],
+      "requires": [
+        "ui_lib",
+        "net_lib",
+        "ai_lib"
       ]
     },
     "storage_crafter": {
       "description": "crafting turtles for vault",
       "note": "on the turtle run storage_crafter; on the storage computer also install vault and run vault",
-      "version": "c26532444c24",
+      "version": "16640ab868a9",
       "files": [
         "storage_crafter.lua",
         "storage_crafter/craft_jobs.lua",
@@ -61,20 +200,101 @@
         "storage_crafter/craft_planner.lua",
         "storage_crafter/craft_teach.lua",
         "storage_crafter/crafter.lua",
+        "storage_crafter/crafter_commands.lua",
         "storage_crafter/crafter_protocol.lua",
+        "storage_crafter/crafter_screen.lua",
         "storage_crafter/crafter_turtle.lua",
         "storage_crafter/recipes.lua",
         "storage_crafter/vault_extension.lua"
+      ],
+      "requires": [
+        "ui_lib",
+        "net_lib"
       ]
+    },
+    "tree_farm": {
+      "description": "tree farm turtle: waits, chops, replants and delivers one tree spot",
+      "note": "run tree_farm on the turtle; it installs turtle_lib, ui_lib and net_lib too",
+      "version": "5a0b76350bb3",
+      "files": [
+        "tree_farm.lua",
+        "tree_farm/abort.lua",
+        "tree_farm/chop_column.lua",
+        "tree_farm/chop_common.lua",
+        "tree_farm/chop_follow.lua",
+        "tree_farm/chop_plane.lua",
+        "tree_farm/commands.lua",
+        "tree_farm/config.lua",
+        "tree_farm/cycle.lua",
+        "tree_farm/furnace.lua",
+        "tree_farm/inventory.lua",
+        "tree_farm/main.lua",
+        "tree_farm/plant.lua",
+        "tree_farm/recovery.lua",
+        "tree_farm/rig.lua",
+        "tree_farm/saplings.lua",
+        "tree_farm/species.lua",
+        "tree_farm/status.lua"
+      ],
+      "requires": [
+        "turtle_lib",
+        "ui_lib",
+        "net_lib"
+      ]
+    },
+    "turtle_lib": {
+      "description": "shared Lua library for the turtle programs (state saving, helpers)",
+      "note": "a library with no program; the installer fetches it with the programs that need it",
+      "version": "155a51462904",
+      "files": [
+        "turtle_lib/automata.lua",
+        "turtle_lib/inventory.lua",
+        "turtle_lib/pose.lua",
+        "turtle_lib/state.lua",
+        "turtle_lib/state_stream.lua",
+        "turtle_lib/util.lua"
+      ],
+      "library": true
+    },
+    "ui_lib": {
+      "description": "shared screen library for the programs (design language, status board, widgets)",
+      "note": "a library with no program; the installer fetches it with the programs that need it",
+      "version": "8f92d514ee23",
+      "files": [
+        "ui_lib/app.lua",
+        "ui_lib/board.lua",
+        "ui_lib/draw.lua",
+        "ui_lib/layout.lua",
+        "ui_lib/pair_prompt.lua",
+        "ui_lib/style.lua",
+        "ui_lib/targets.lua",
+        "ui_lib/teletext.lua",
+        "ui_lib/text.lua",
+        "ui_lib/widgets.lua"
+      ],
+      "library": true
     },
     "vault": {
       "description": "storage program for the CC Storage Terminal mod",
       "note": "run vault",
-      "version": "073533ee6251",
+      "version": "571b0243e49c",
       "files": [
         "vault.lua",
+        "vault/commands.lua",
         "vault/extensions.lua",
-        "vault/main.lua"
+        "vault/main.lua",
+        "vault/safe_results.lua",
+        "vault/save_file.lua",
+        "vault/stations.lua",
+        "vault/stations_logic.lua",
+        "vault/stations_moves.lua",
+        "vault/stations_store.lua",
+        "vault/stock.lua",
+        "vault/stock_keeper.lua",
+        "vault/stock_targets.lua"
+      ],
+      "requires": [
+        "net_lib"
       ]
     }
   }

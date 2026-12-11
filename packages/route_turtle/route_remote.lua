@@ -8,6 +8,22 @@
 -- live in src/lib/remote_*.lua. Keyboard first: arrows and Enter pick, Tab goes back.
 -- Idle cost: only the open Status screen polls (every 2 s); everything else waits in
 -- os.pullEvent.
+-- Guard: an installer from before dependencies installs this package without turtle_lib once.
+-- Say so in one line and stop; a second "install route_turtle" fetches it. Must stay the first library require.
+-- "update" runs before the guards: it is how an old install gets its libraries.
+local installerCall = require("src.lib.installer_call")
+local installer = installerCall.run
+if (...) == "update" then
+  installer("route_turtle")
+  return
+end
+-- Libraries are checked in order; the first missing one is named.
+local missing = installerCall.guard("route_turtle", { "turtle_lib.pose", "ui_lib.style" }, require)
+if missing then
+  print(missing)
+  return
+end
+local uiApp = require("ui_lib.app")
 local route_client = require("src.lib.route_client")
 local route_util = require("src.lib.route_util")
 local remote_app = require("src.lib.remote_app")
@@ -17,16 +33,7 @@ local remote_record = require("src.lib.remote_record")
 local remote_recover = require("src.lib.remote_recover")
 
 local args = { ... }
--- Updates (see the installer): "route_remote update" reinstalls the package from GitHub; every start
--- checks once whether a newer version is published (one line if so, nothing when offline).
--- Without /install.lua (a package copied in by hand) the check says nothing; update says how to get it.
-local function installer(...)
-  if fs.exists("/install.lua") then
-    shell.run("/install.lua", ...)
-  elseif ... ~= "check" then
-    print("No installer here; get it with: wget run https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/install.lua")
-  end
-end
+-- Updates: see src/lib/installer_call.lua (dispatched above, before the library guards).
 
 local CLIENT_FILE = "state/route/client.dat"
 local POLL_SECS = 2
@@ -75,7 +82,7 @@ local function pairNew(app)
   end
   local ok, label = app.client:pairId(t.id, code, remote_app.CALL)
   if not ok then
-    return ui:notice("Pair", { "Not paired:", remote_app.errText(label) }, colours.red)
+    return ui:notice("Pair", { "Not paired:", remote_app.errText(label) }, "bad")
   end
   app:setLabel(t.id, str(label) or t.label)
   ui:notice("Pair", { "Paired with " .. app:label(t.id) .. "." })
@@ -132,7 +139,7 @@ local function statusScreen(app, tid)
   local function act(msgType, body, title)
     local data, e = app:call(tid, msgType, body or {})
     if not data then
-      ui:notice(title, { e }, colours.red)
+      ui:notice(title, { e }, "bad")
     elseif msgType == "abort" then
       ui:notice(title, { data.cancelled and ("Discarded the stopped job " .. (str(data.cancelled) or "") .. ".")
         or "Stopping after this step; then it goes home." })
@@ -141,7 +148,7 @@ local function statusScreen(app, tid)
   poll()
   while true do
     ui:clear()
-    ui:header("Status: " .. app:label(tid))
+    ui:header("Status: " .. app:label(tid), remote_app.statusState(st, err))
     local lines = st and remote_app.statusLines(st) or { "No status yet." }
     local p = app.progress and app.progress[tid]
     if st and st.job and p and p.text then
@@ -221,7 +228,7 @@ end
 local function logScreen(app, tid)
   local data, err = app:call(tid, "log_get", { n = LOG_ENTRIES })
   if not data then
-    return app.ui:notice("Log", { err }, colours.red)
+    return app.ui:notice("Log", { err }, "bad")
   end
   app.ui:scroll("Log: " .. app:label(tid), logLines(data))
 end
@@ -270,7 +277,8 @@ local function stateWord(st)
   return " idle"
 end
 
-local function turtles(app)
+-- firstLines: shown above the menu on its first showing only (the installer's update lines).
+local function turtles(app, firstLines)
   local sel = 1
   while true do
     local list, items = app:turtles(), {}
@@ -280,8 +288,13 @@ local function turtles(app)
     items[#items + 1] = "+ Pair new"
     local note = app.notice
     app.notice = nil
+    local lines = firstLines or {}
+    firstLines = nil
+    if note then
+      lines[#lines + 1] = note
+    end
     local i = app.ui:menu("Turtles", items, { selected = sel, footer = "Enter open  Tab quit",
-      lines = note and { note } or nil })
+      lines = #lines > 0 and lines or nil })
     if not i then
       return
     end
@@ -294,6 +307,10 @@ local function turtles(app)
   end
 end
 
+-- The installer's check prints "Update available" lines; the Turtles menu's first redraw would wipe them, so
+-- they are captured (whole, on a wide invisible window) and shown above that menu, its first screen.
+local updateLines
+
 local function main()
   local modem = findModem()
   if not modem then
@@ -304,7 +321,8 @@ local function main()
   local client = route_client.new({ rednet = rednet, selfId = os.getComputerID(), pairingPath = CLIENT_FILE })
   local screen = type(term.current) == "function" and term.current() or term
   local app = remote_app.new({ term = screen, client = client, onAsk = remote_recover.answer })
-  local ok, err = pcall(turtles, app)
+  local ok, err = pcall(turtles, app, updateLines)
+  updateLines = nil
   screen.clear()
   screen.setCursorPos(1, 1)
   if not ok then
@@ -312,17 +330,8 @@ local function main()
   end
 end
 
-if args[1] == "update" then
-  installer("route_turtle")
-  return
-end
-installer("check", "route_turtle")
+updateLines = uiApp.updateLines(installer, "route_turtle")
 
-local ok, err = pcall(main)
-if not ok then
-  if err == "Terminated" then
-    print("route_remote stopped.")
-  else
-    print("Error: " .. tostring(err))
-  end
-end
+-- Like the turtle programs: a crash ends on the ui_lib error screen (R retry, Q quit) instead of a
+-- stack trace; Ctrl+T prints "route_remote stopped.".
+uiApp.run("route_remote", main)

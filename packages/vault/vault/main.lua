@@ -5,11 +5,14 @@
 -- The ROM demo (cc_storage_terminal.demo) is the small reference without these.
 local storage = require("cc_storage_terminal.storage_index")
 local remote = require("cc_storage_terminal.remote")
+local stationsStore = require("vault.stations_store")
+local saveFile = require("vault.save_file")
 
 local M = {}
 
 local CONFIG_PATH = "/.storage_demo.dat"
 local FIRST_OUTPUT_SLOT = 10
+local DEMAND_MAX = 1000000 -- cap on one key's summed api.demand
 -- Button numbers are CC's own (mouse_click): 1 left, 2 right, 3 middle.
 local STACK_BUTTON = 1
 local ONE_BUTTON = 2
@@ -21,9 +24,13 @@ local MAX_ITEM_ID = 256
 local BACK_KEY = "@back"
 local PINNED_GROUP = "@pinned" -- group ids starting with @ belong to the demo
 local ITEMS_GROUP = "@items"
+-- The one untitled group that holds every item when tiles are shown (id kept from the crafter).
+local TILES_GROUP = "items"
+local GRID_WIDTH = 9 -- cells per row of the terminal grid
 local NOTICE_SECONDS = 10
 local MAX_QUEUE = 512
 local WAKE = "storage_demo_wake"
+local IDLE_CHECK = "vault_idle_check" -- queued when the last tracked call ends
 local STOP = {}
 
 -- terminal: peripheral name, "" = the first storage_terminal found.
@@ -55,8 +62,17 @@ local noticeTimer
 local pins -- { [player] = { itemId, ... } } in pin order, at most storage.MAX_PINS each
 local views -- { [player] = itemId } for players looking inside a folder (or "@..." in an extension view), in memory only
 local remoteViewers -- { [player] = true } for viewers who opened the terminal remotely
-local exts -- { { mod, name, disabled }, ... }
+local exts -- { { mod, name, disabled }, ... }; the first is the built-in stock extension, the second the stations one
+local stockExt -- its record (api.restock skips only this one: the stock keeper is the caller)
+local stationsExt -- the built-in stations extension's record
+local excludedNoted -- { [peripheralName] = true }: names already reported as dropped from the chests list; cleared when the name leaves the excluded union
+local changes -- how many vault-driven changes afterChange has seen (api.changeCount)
+local spare -- fn(plainKey) -> n, set by the stock extension through api.setSpare
 local extEvents -- { [eventName] = true } forwarded to the extensions
+local commandsExt -- the built-in remote commands extension's record (vault/commands.lua)
+local settingsBad -- the settings file was unreadable at start and a good backup was used: the first save replaces it
+local outside = 0 -- station moves and deliveries running in an extension's own coroutine (see tracked)
+local handling -- true while the worker runs one event (a deposit, a station move, a tick): not a safe point to restart
 local queue, queueHead, queueTail, pendingSearch, pendingDeposit
 local terminateCount -- terminates seen; the second one stops at once
 
@@ -93,8 +109,16 @@ local function merge(base, loaded)
   return out
 end
 
+local function parseSettings(text)
+  local ok, data = pcall(textutils.unserialize, text)
+  if ok and type(data) == "table" then
+    return data
+  end
+end
+
 local function loadSettings()
-  if not fs.exists(CONFIG_PATH) then
+  settingsBad = false
+  if not fs.exists(CONFIG_PATH) and not fs.exists(CONFIG_PATH .. ".bak") then
     local handle = fs.open(CONFIG_PATH, "w")
     if handle then
       handle.write(textutils.serialize(defaults))
@@ -102,15 +126,24 @@ local function loadSettings()
     end
     return copy(defaults)
   end
+  -- A save cut off between its two moves leaves only the .bak: it is the good copy (api.saveSettings).
+  local data, info = saveFile.read(CONFIG_PATH, parseSettings)
+  settingsBad = info ~= nil and info.mainBad == true
+  return merge(defaults, data)
+end
 
-  local handle = fs.open(CONFIG_PATH, "r")
-  if not handle then
-    return copy(defaults)
+-- Writes `settings` to /.storage_demo.dat atomically (the one writer of the file for the program and its
+-- extensions; api.saveSettings). Returns true, or false and the reason.
+local function saveSettings()
+  local encoded, text = pcall(textutils.serialize, settings)
+  if not encoded then
+    return false, "cannot encode the settings: " .. tostring(text)
   end
-  local text = handle.readAll()
-  handle.close()
-  local ok, data = pcall(textutils.unserialize, text)
-  return merge(defaults, ok and data or nil)
+  local ok, reason = saveFile.save(CONFIG_PATH, text, { replaceBad = settingsBad })
+  if ok then
+    settingsBad = false
+  end
+  return ok, reason
 end
 
 -- Pins: a missing or broken file means no pins. Only plain item id strings are kept, at most
@@ -243,6 +276,29 @@ local function anyBusy()
   return first("busy")
 end
 
+-- The api's busy: an extension reports busy, or a tracked call is running.
+local function busyNow()
+  return outside > 0 or anyBusy()
+end
+
+-- Wraps a station move or delivery that extensions call from their own coroutines (the steward's task):
+-- while one runs, busyNow is true, so a restart waits. When the last one ends the remote commands loop gets
+-- an event to re-check a waiting restart. Errors pass through unchanged.
+local function tracked(fn)
+  return function(...)
+    outside = outside + 1
+    local result = table.pack(pcall(fn, ...))
+    outside = outside - 1
+    if outside == 0 then
+      os.queueEvent(IDLE_CHECK)
+    end
+    if not result[1] then
+      error(result[2], 0)
+    end
+    return unpack(result, 2, result.n)
+  end
+end
+
 local function reservedTotal(key)
   local total = 0
   for _, answer in ipairs(each("reserved", key)) do
@@ -267,14 +323,46 @@ local function findTerminalName(wanted)
   return nil
 end
 
+-- The names no extension may see as storage: the union of every extension's own api.setExcluded list. A
+-- list belongs to its extension's record, so it keeps holding after that extension is disabled, and one
+-- extension cannot un-exclude another's names.
+local function excludedUnion()
+  local union = {}
+  for _, ext in ipairs(exts or {}) do
+    for name in pairs(ext.excluded or {}) do
+      union[name] = true
+    end
+  end
+  return union
+end
+
+-- The inventories vault treats as storage. The excluded union (stations) is dropped from both the explicit
+-- chests list and the automatic one: this is the single place that decides what storage is, so scans,
+-- takes, deposits and the crafter's returns never see an excluded chest.
 local function chestNames()
+  local excluded = excludedUnion()
+  -- A name that left the excluded union is reported again if it returns.
+  for name in pairs(excludedNoted) do
+    if not excluded[name] then excludedNoted[name] = nil end
+  end
   if type(settings.chests) == "table" and #settings.chests > 0 then
-    return settings.chests
+    local names = {}
+    for _, name in ipairs(settings.chests) do
+      if type(name) == "string" and excluded[name] then
+        if not excludedNoted[name] then
+          excludedNoted[name] = true
+          print("Station " .. name .. " is not storage")
+        end
+      else
+        names[#names + 1] = name
+      end
+    end
+    return names
   end
 
   local names = {}
   for _, name in ipairs(peripheral.getNames()) do
-    if name ~= terminalName and peripheral.hasType(name, "inventory") then
+    if name ~= terminalName and not excluded[name] and peripheral.hasType(name, "inventory") then
       names[#names + 1] = name
     end
   end
@@ -342,7 +430,8 @@ end
 
 -- Our rule for the status panel: real status (the fill bar, progress, the extensions' lines) on top,
 -- the short-lived notice on the bottom lines as a heading line and its text, wrapped to the panel width and
--- never cut off: when the panel is too short, status lines give way from the bottom up.
+-- never cut off: when the panel is too short, status lines give way from the bottom up, entries with
+-- `sticky = true` (an extension's line that must stay visible) after all others.
 local function withNotice(entries)
   if not state.notice then
     return entries
@@ -358,9 +447,17 @@ local function withNotice(entries)
   for _, entry in ipairs(entries) do
     used = used + entryLines(entry)
   end
+  -- Entries an extension marked `sticky` give way last (and from the bottom up among themselves).
   while used > height and #entries > 0 do
-    used = used - entryLines(entries[#entries])
-    entries[#entries] = nil
+    local drop = #entries
+    for i = #entries, 1, -1 do
+      if not entries[i].sticky then
+        drop = i
+        break
+      end
+    end
+    used = used - entryLines(entries[drop])
+    table.remove(entries, drop)
   end
   -- Blank lines down to the notice, so it ends on the panel's last line (setStatus takes 45 entries).
   if height ~= math.huge then
@@ -407,13 +504,17 @@ local function statusEntries()
   end
   for _, answer in ipairs(each("status")) do
     for _, entry in ipairs(type(answer[1]) == "table" and answer[1] or {}) do
-      entries[#entries + 1] = entry
+      -- A copy: `sticky` is vault's own key (setStatus raises on unknown keys) and is stripped below.
+      local copy = {}
+      for key, value in pairs(type(entry) == "table" and entry or {}) do copy[key] = value end
+      entries[#entries + 1] = copy
     end
   end
   entries = withNotice(entries)
   -- The panel-wide scale is applied here: the terminal has only per-entry scales.
   for _, entry in ipairs(entries) do
     entry.scale = entry.scale or statusScale
+    entry.sticky = nil
   end
   return entries
 end
@@ -513,6 +614,39 @@ local function withPinHeading(entries, groups, pinned)
   return out
 end
 
+-- The menu tiles every enabled extension offers this player (hook tiles(player) -> array of
+-- { name, key, label }), right-aligned in row 1: the first tile at the rightmost column, the rest
+-- to its left; the built-in stock extension's tile comes after all the others, the stations one after
+-- that. Malformed tiles are skipped; at most GRID_WIDTH are kept. Counts are always 0.
+local function collectTiles(player, groupId)
+  local tiles = {}
+  -- The built-in tiles go last, stock then stations then the pairing ones: the given extensions' tiles keep the cells they had
+  -- (Teach at column 9).
+  local order = {}
+  for _, ext in ipairs(exts) do
+    if ext ~= stockExt and ext ~= stationsExt and ext ~= commandsExt then order[#order + 1] = ext end
+  end
+  order[#order + 1] = stockExt
+  order[#order + 1] = stationsExt
+  order[#order + 1] = commandsExt
+  for _, ext in ipairs(order) do
+    local list = callExt(ext, "tiles", player)
+    if type(list) == "table" then
+      for _, tile in ipairs(list) do
+        if #tiles < GRID_WIDTH and type(tile) == "table" and type(tile.name) == "string"
+            and type(tile.key) == "string" and string.sub(tile.key, 1, 1) == "@"
+            and #tile.key <= storage.MAX_KEY and (tile.label == nil or type(tile.label) == "string") then
+          tiles[#tiles + 1] = {
+            name = tile.name, key = tile.key, label = tile.label, count = 0,
+            group = groupId, column = GRID_WIDTH + 1 - (#tiles + 1), row = 1,
+          }
+        end
+      end
+    end
+  end
+  return tiles
+end
+
 -- The search result for one viewer: the player's pins first, then stock, then what the extensions
 -- add. The list never exceeds the 1024 entry limit. A player inside a folder gets that folder's
 -- detail view instead (a folder with no variants left is closed); inside an extension view the
@@ -520,7 +654,7 @@ end
 local function sendResults(player, query)
   local viewId = views[player]
   if isMenuKey(viewId) then
-    if first("render", player, viewId) then
+    if first("render", player, viewId, query) then
       return
     end
     views[player] = nil
@@ -553,6 +687,23 @@ local function sendResults(player, query)
     total = total + (tonumber(answer[1]) or 0)
     groups = answer[2] or groups
   end
+  -- Tiles need a group to be pinned in (setResults rejects column without one): the extensions'
+  -- first group, else one untitled group that holds every item. Items flow around the tiles.
+  local tiles = collectTiles(player, groups and groups[1] and groups[1].id or TILES_GROUP)
+  if #tiles > 0 then
+    if groups == nil then
+      groups = { { id = TILES_GROUP, title = "" } }
+      for _, entry in ipairs(entries) do
+        entry.group = TILES_GROUP
+      end
+    end
+    while #entries > 0 and #entries + #tiles > storage.MAX_RESULTS do
+      entries[#entries] = nil
+    end
+    for _, tile in ipairs(tiles) do
+      entries[#entries + 1] = tile
+    end
+  end
   if anyPinned then
     groups = withPinHeading(entries, groups, pinned)
   end
@@ -562,8 +713,9 @@ local function sendResults(player, query)
     print("setResults failed: " .. tostring(err))
     return
   end
-  if total > #entries then
-    state.truncated = { shown = #entries, total = total }
+  local shown = #entries - #tiles -- the tiles are not search results
+  if total > shown then
+    state.truncated = { shown = shown, total = total }
   else
     state.truncated = nil
   end
@@ -585,6 +737,7 @@ end
 
 -- The progress line belongs to busy extensions: it goes when none is busy any more.
 local function afterChange()
+  changes = changes + 1
   reindex()
   if not anyBusy() then
     state.progress = nil
@@ -594,7 +747,12 @@ end
 
 -- A short-lived notice: `text` (a "\n" starts a new line) under `heading`, a few words saying what
 -- it is about; without one the heading is "Error" for an orange notice, else "Info".
+local initNotices -- while the extensions' init hooks run: the notices they post, shown together afterwards
 local function showNotice(text, color, heading)
+  if initNotices then
+    initNotices[#initNotices + 1] = { text = text, color = color, heading = heading }
+    return
+  end
   state.notice = text
   state.noticeColor = color
   state.noticeHeading = heading
@@ -760,10 +918,16 @@ end
 
 -- The shortfall hook: true when an extension queued the craft; else false, the first reason given
 -- (a string) by an extension that refused, and the most any of them said it could make (0 to missing - 1).
-local function askShortfall(player, key, missing)
+-- `opts` (nil for terminal takes, { station = id } for station deliveries) is passed on to the hook.
+local function askShortfall(player, key, missing, opts)
   local reason, could = nil, 0
   for _, ext in ipairs(exts) do
-    local queued, why, possible = callExt(ext, "shortfall", player, key, missing)
+    local queued, why, possible
+    if opts == nil then
+      queued, why, possible = callExt(ext, "shortfall", player, key, missing)
+    else
+      queued, why, possible = callExt(ext, "shortfall", player, key, missing, opts)
+    end
     if queued then
       return true
     end
@@ -799,6 +963,85 @@ local function onRequest(player, key, amount)
       updateStatus()
     end
   end
+end
+
+-- The one entry point that moves items after a player's Yes: to the terminal (no station) or into a station.
+-- Returns { moved, asked, queued, missing, text }; what the stock cannot cover goes to the shortfall hook.
+local function deliver(key, count, stationId)
+  local result = { moved = 0, asked = count, queued = false, missing = 0, text = "" }
+  if index == nil or type(key) ~= "string" or key == "" or isMenuKey(key) or type(count) ~= "number"
+      or count ~= math.floor(count) or count < 1 or count > MAX_PROMPT_AMOUNT then
+    result.text = "Nothing to move"
+    return result
+  end
+  local stations = stationsExt.mod
+  local stockPart, moved_full, pushWhy, pushCode = 0, false, nil, nil
+  if stationId == nil then
+    local covered, moved = takeItems(key, count)
+    result.moved, stockPart = moved, covered
+    result.missing = count - covered
+    moved_full = moved < covered
+  else
+    if type(stationId) ~= "number" or not stations.find(stationId) then
+      result.text = "No such station"
+      return result
+    end
+    if not stationsStore.isPlainKey(key) then
+      result.text = "Only plain items can be pushed"
+      return result
+    end
+    if stations.importsKey(stationId, key) then
+      result.text = "That station imports this item"
+      return result
+    end
+    local available = storage.count(index, key) - reservedTotal(key)
+    stockPart = math.min(count, math.max(0, available))
+    if stockPart > 0 then
+      result.moved, pushWhy, pushCode = stations.pushTo(stationId, key, stockPart)
+      if pushCode == "stock" then
+        stockPart = result.moved -- the index was stale: storage really held less
+      end
+    else
+      local can, why, code = stations.canReceive(stationId)
+      if not can then
+        pushWhy, pushCode = why, code
+      end
+    end
+    result.missing = count - stockPart
+  end
+  -- A station that cannot take items (full, gone, being emptied, refusing) gets no craft: the result
+  -- would have nowhere to go. "stock" and "partial" are about the stock or a bounded push, not the station.
+  local blocked = pushCode ~= nil and pushCode ~= "stock" and pushCode ~= "partial"
+  local text = string.format("Moved %d of %d", result.moved, count)
+  if stationId == nil then
+    if moved_full then
+      text = text .. ": output full"
+    end
+  elseif blocked then
+    if pushCode == "capacity" then
+      text = text .. ": station full"
+    elseif pushWhy then
+      text = text .. ": " .. pushWhy -- not about capacity: say what pushTo said
+    end
+  elseif pushCode == "stock" and result.moved < count and pushWhy then
+    text = text .. ": " .. pushWhy
+  end
+  if result.missing > 0 then
+    if blocked then
+      text = text .. "; no craft queued"
+    else
+      local queued, reason = askShortfall("@steward", key, result.missing, stationId and { station = stationId } or nil)
+      result.queued = queued
+      if queued then
+        text = text .. "; crafting " .. result.missing
+        if settings.craftingPaused == true then text = text .. " (crafting is paused)" end
+      elseif reason then
+        text = text .. "; " .. reason
+      end
+    end
+  end
+  result.text = text
+  return result
 end
 
 local function onEvent(event, a, b, c, d, e, f, g)
@@ -933,7 +1176,10 @@ local function worker()
     elseif item[1] == "terminal_deposit" then
       pendingDeposit[tostring(item[2]) .. "\0" .. tostring(item[3])] = nil -- a deposit that arrives from now on queues another pass
     end
+    handling = true
     local ok, err = pcall(onEvent, item[1], item[2], item[3], item[4], item[5], item[6], item[7], item[8])
+    handling = false
+    pcall(commandsExt.mod.checkRestart) -- a restart asked while busy goes now that this event is done
     if not ok then
       if tostring(err):match("Terminated$") then
         error(err, 0) -- a terminate raised inside a hook ends the demo, as it would end any program
@@ -943,25 +1189,44 @@ local function worker()
   end
 end
 
--- Runs an extension's task without terminate events: the worker decides when to stop, so a first
--- Ctrl+T can let running work finish. A task that fails disables its extension and then idles.
-local function taskRunner(ext)
+-- Runs a task without terminate events: the worker decides when to stop, so a first Ctrl+T can let
+-- running work finish. A failed task disables its extension, if any, and then idles.
+local function taskRunner(task, ext)
   return function()
-    local co = coroutine.create(ext.mod.task)
+    local co = coroutine.create(task)
     local ok, filter = coroutine.resume(co)
-    while ok and not ext.disabled and coroutine.status(co) ~= "dead" do
+    while ok and (not ext or not ext.disabled) and coroutine.status(co) ~= "dead" do
       local event = table.pack(os.pullEventRaw())
       if event[1] ~= "terminate" and (filter == nil or filter == event[1]) then
         ok, filter = coroutine.resume(co, unpack(event, 1, event.n))
       end
     end
     if not ok then
-      disable(ext, filter)
+      if ext then
+        disable(ext, filter)
+      else
+        print("Task stopped: " .. tostring(filter)) -- never silent: a dead task would leave its feature dead
+      end
     end
     while true do -- returning would end parallel.waitForAny, and with it the whole program
       os.pullEventRaw("storage_demo_idle")
     end
   end
+end
+
+local function noSpare()
+  return 0
+end
+
+-- A built-in module that cannot be loaded (a half-finished update) ends the start with one clear line,
+-- not a stack trace: the player runs `vault update`.
+local function requireBuiltin(name)
+  local ok, module = pcall(require, "vault." .. name)
+  if not ok then
+    error("vault: " .. name .. " module failed to load: " .. string.match(tostring(module), "^[^\r\n]*")
+      .. "; run `vault update`", 0)
+  end
+  return module
 end
 
 local function reset(extensions)
@@ -971,6 +1236,16 @@ local function reset(extensions)
   queue, queueHead, queueTail, pendingSearch, pendingDeposit, terminateCount = {}, 1, 0, {}, {}, 0
   remoteBase = nil
   exts = loadExtensions(extensions)
+  -- The built-in stock extension always runs first, then the stations one and the remote commands one, ahead of the given ones.
+  stockExt = loadExtensions({ requireBuiltin("stock") })[1]
+  stationsExt = loadExtensions({ requireBuiltin("stations") })[1]
+  commandsExt = loadExtensions({ requireBuiltin("commands") })[1]
+  table.insert(exts, 1, commandsExt)
+  table.insert(exts, 1, stationsExt)
+  table.insert(exts, 1, stockExt)
+  excludedNoted, changes = {}, 0
+  index = nil
+  spare = noSpare
 end
 
 local function main()
@@ -1010,41 +1285,198 @@ local function main()
     statusScale = DEFAULTS.statusScale
   end
   pins = loadPins()
-  reindex()
-  print("Terminal: " .. terminalName)
-  print("Chests: " .. #index.names)
+
+  -- An error in the stock extension's spare function must not reach the crafter: nothing is spare then.
+  local function safeSpare(plainKey)
+    local ok, count = pcall(spare, plainKey)
+    if not ok then
+      print("Stock spare function failed: " .. tostring(count))
+      return 0
+    end
+    count = tonumber(count)
+    if count == nil or count ~= count or count == math.huge or count < 0 then
+      return 0
+    end
+    return math.floor(count)
+  end
+
+  -- Hooks that need the index (progress, refreshAll, refreshPlayer, updateStatus) are quiet no-ops before
+  -- the first scan, so a prepare hook that calls one is not disabled for it.
+  local function afterScan(fn)
+    return function(...)
+      if index ~= nil then return fn(...) end
+    end
+  end
+
+  -- The presence text: the label, plus the one-line note an extension gave (the crafter says "crafting paused").
+  local presenceInstance, presenceNote
+  local function publishPresence()
+    if not presenceInstance then return end
+    local label = os.getComputerLabel() or "Storage"
+    pcall(function()
+      presenceInstance:set({ state = "ok", code = "serving", text = presenceNote and (label .. ": " .. presenceNote) or label })
+    end)
+  end
 
   local api = {
     getIndex = function() return index end,
+    -- A short note (or nil) shown after the label in the presence text; the state stays ok and the code
+    -- serving, since storage still serves. Safe at any time; it takes effect once the presence runs.
+    setPresenceNote = function(note)
+      note = type(note) == "string" and note ~= "" and note or nil
+      if note == presenceNote then return end
+      presenceNote = note
+      publishPresence()
+    end,
     rescan = function()
       reindex()
       return index
     end,
     terminal = terminal, terminalName = terminalName, settings = settings,
+    -- Saves api.settings to /.storage_demo.dat (atomic) -> ok, reason. Extensions never write the file.
+    saveSettings = saveSettings,
+    -- How long the stock keeper rests an item after a failed restock; extensions that remember a failure
+    -- (the crafter's) use the same span.
+    restockBackoffSeconds = require("vault.stock_keeper").BACKOFF_SECONDS,
     promptAmount = promptAmount,
     notify = showNotice,
-    progress = function(text, fraction)
+    progress = afterScan(function(text, fraction)
       state.progress = text and { text = text, fraction = fraction } or nil
       updateStatus()
-    end,
+    end),
     afterChange = afterChange,
-    refreshPlayer = refreshPlayer,
-    refreshAll = refreshAll,
-    updateStatus = updateStatus,
-    setView = function(player, viewKey) views[player] = viewKey end,
+    refreshPlayer = afterScan(refreshPlayer),
+    refreshAll = afterScan(refreshAll),
+    updateStatus = afterScan(updateStatus),
+    -- Another extension's setView ends the view the stations extension (or any other with a "view" hook)
+    -- kept for the player: hook view(player, oldKey, newKey), asked once when the key really changes.
+    setView = function(player, viewKey)
+      local old = views[player]
+      views[player] = viewKey
+      if old ~= viewKey then
+        each("view", player, old, viewKey)
+      end
+    end,
+    -- How many of the item the extensions hold back (queued crafts); the stock extension keeps spare stock by it.
+    reserved = reservedTotal,
     isRemote = function(player) return remoteViewers[player] == true end,
+    -- The stock extension registers fn(plainKey) -> how many of the item are spare (not reserved).
+    setSpare = function(fn)
+      if type(fn) == "function" then spare = fn end
+    end,
+    -- Asks every enabled extension except the stock one (the caller) to make `missing` of `key`:
+    -- returns the first amount made (> 0), else 0 and the first reason an extension gave.
+    restock = function(key, missing)
+      local reason
+      for _, ext in ipairs(exts) do
+        if ext ~= stockExt then
+          local made, why = callExt(ext, "restock", key, missing, safeSpare)
+          if type(made) == "number" and made > 0 then
+            return made
+          end
+          if reason == nil and type(why) == "string" then
+            reason = why
+          end
+        end
+      end
+      return 0, reason
+    end,
+    -- How many of the item are spare (not reserved, not held back for a stock target): 0 when the stock
+    -- extension's function fails.
+    spare = safeSpare,
+    -- What the extensions want kept in stock, summed: { [plainKey] = n } from every enabled extension's
+    -- demand hook; an answer that is not a table, a key that is not a plain item key (id plus "@", at most
+    -- storage.MAX_KEY long) and an amount that is not a
+    -- positive finite number are ignored; each amount is floored to whole items (below 1: dropped); each sum is
+    -- capped at DEMAND_MAX.
+    demand = function()
+      local total = {}
+      for _, answer in ipairs(each("demand")) do
+        if type(answer[1]) == "table" then
+          for key, amount in pairs(answer[1]) do
+            if stationsStore.isPlainKey(key) and type(amount) == "number" and amount > 0 and amount < math.huge then
+              local whole = math.floor(amount) -- whole items only: a fraction never reaches restock
+              if whole >= 1 then
+                total[key] = math.min(DEMAND_MAX, (total[key] or 0) + whole)
+              end
+            end
+          end
+        end
+      end
+      return total
+    end,
+    -- How many changes vault itself has made to the chests (every afterChange): lets an extension tell its
+    -- own moves from other changes between two looks.
+    changeCount = function() return changes end,
+    -- True while any extension reports busy (a craft is running).
+    busy = busyNow,
+    -- True while a net_lib restart waits for a safe point (the stock keeper then asks for no new restocks).
+    restartPending = function() return commandsExt.mod.restartPending() end,
+    -- Moves items after a player's Yes: see deliver.
+    deliver = tracked(deliver),
+    -- The stations module's functions: find (id or name), list, importsKey, pushTo, canReceive, setKeepRule.
+    stations = function()
+      local mod = stationsExt.mod
+      return {
+        find = mod.find, list = mod.list, importsKey = mod.importsKey, pushTo = tracked(mod.pushTo),
+        canReceive = mod.canReceive, setKeepRule = tracked(mod.setKeepRule),
+      }
+    end,
   }
-  local tasks = { puller, worker }
+  -- Each extension gets its own api table: the shared functions through __index, and its own setExcluded,
+  -- which replaces only that extension's list of inventories that are not storage (an array of peripheral
+  -- names; anything else in it is ignored). The lists are unioned in chestNames, and an extension cannot
+  -- un-exclude another's names. A change takes effect at the next scan: call afterChange or rescan.
   for _, ext in ipairs(exts) do
-    callExt(ext, "init", api)
+    ext.api = setmetatable({
+      setExcluded = function(names)
+        local set = {}
+        for _, name in ipairs(type(names) == "table" and names or {}) do
+          if type(name) == "string" then set[name] = true end
+        end
+        ext.excluded = set
+      end,
+    }, { __index = api, __newindex = api }) -- writes go to the shared table, as with one shared api before
+  end
+  -- prepare runs before the first scan, so an extension can say which inventories are not storage. Safe
+  -- to call there: setExcluded, rescan, notify, settings, demand, spare, busy, changeCount. getIndex is
+  -- nil, and progress, refreshAll, refreshPlayer and updateStatus do nothing until the first scan has run.
+  for _, ext in ipairs(exts) do
+    callExt(ext, "prepare", ext.api)
+  end
+  reindex()
+  print("Terminal: " .. terminalName)
+  print("Chests: " .. #index.names)
+
+  local tasks = { puller, worker }
+  -- The status has one notice slot: what several extensions say at start is joined into one notice (lines in
+  -- extension order, the first color given, the headings joined), so none overwrites another.
+  initNotices = {}
+  for _, ext in ipairs(exts) do
+    callExt(ext, "init", ext.api)
     if not ext.disabled then
       for _, name in ipairs(ext.mod.events or {}) do
         extEvents[name] = true
       end
       if ext.mod.task ~= nil then
-        tasks[#tasks + 1] = taskRunner(ext)
+        tasks[#tasks + 1] = taskRunner(ext.mod.task, ext)
       end
     end
+  end
+
+  local pending = initNotices
+  initNotices = nil
+  if #pending > 0 then
+    local texts, headings, seen, color = {}, {}, {}, nil
+    for _, item in ipairs(pending) do
+      texts[#texts + 1] = tostring(item.text)
+      color = color or item.color
+      if item.heading ~= nil and not seen[item.heading] then
+        seen[item.heading] = true
+        headings[#headings + 1] = tostring(item.heading)
+      end
+    end
+    showNotice(table.concat(texts, "\n"), color, #headings > 0 and table.concat(headings, ", ") or nil)
   end
 
   if remote.startBase(peripheral, rednet, "storage_" .. os.getComputerID()) then
@@ -1053,18 +1485,65 @@ local function main()
   else
     print("Remote access: off (no wireless modem)")
   end
+  local hasPresence, presenceLib = pcall(require, "net_lib.presence")
+  if not hasPresence then
+    print("net_lib is missing: run `install vault` once more")
+  end
   print("Press Ctrl+T to stop.")
   -- Players may already have the screen open (the demo was restarted): answer them now.
   refreshAll()
   statusTimer = os.startTimer(settings.statusSeconds)
 
-  parallel.waitForAny(unpack(tasks))
+  local p
+  if hasPresence then
+    -- Presence shares rednet with the wireless access-card relay.
+    local made, instance = pcall(function() return presenceLib.new({ program = "vault", modems = "wireless" }) end)
+    if made then p = instance end
+  end
+  if p then
+    presenceInstance = p
+    publishPresence()
+    tasks[#tasks + 1] = taskRunner(function() p:run() end)
+  end
+
+  -- net_lib commands: the built-in restart plus every enabled extension's `commands()` table. Without
+  -- net_lib.command (an old install) vault runs without them.
+  local handlerTables = {}
+  for _, ext in ipairs(exts) do
+    local list = callExt(ext, "commands")
+    if type(list) == "table" then
+      handlerTables[#handlerTables + 1] = { name = ext.name, handlers = list }
+    end
+  end
+  local started, startedWhy = commandsExt.mod.start({
+    api = commandsExt.api, tables = handlerTables, presence = p,
+    -- A safe point to reboot: the worker is between events and no extension reports work (a craft job).
+    idle = function() return not handling and not busyNow() end,
+    reboot = function() os.reboot() end,
+  })
+  if started then
+    tasks[#tasks + 1] = taskRunner(commandsExt.mod.run)
+  elseif startedWhy then
+    print(startedWhy)
+  end
+
+  local ok, err = pcall(parallel.waitForAny, unpack(tasks))
+  pcall(commandsExt.mod.stop) -- a waiting pair request hears "timeout"
+  -- The worker returns after its queued stop. A hook can also raise Terminated during the wait.
+  if p and (ok or tostring(err):match("Terminated$")) then
+    pcall(function() p:stop() end)
+  end
+  if not ok then error(err, 0) end
 end
 
 -- extensions: array of extension tables (see help storage_terminal); missing or broken ones are
 -- reported and skipped.
 function M.run(extensions)
-  reset(extensions)
+  local started, startErr = pcall(reset, extensions)
+  if not started then
+    print(tostring(startErr)) -- one line, once; no crash loop
+    return
+  end
   local ok, err = pcall(main)
   if not ok and not tostring(err):match("Terminated$") then
     print("Error: " .. tostring(err))

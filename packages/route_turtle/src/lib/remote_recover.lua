@@ -21,7 +21,7 @@ function M.answer(app, from, q)
   end
   local data, err = app:call(from, "answer", { qid = q.qid, answer = q.choices[i] })
   if not data then
-    ui:notice("Answer", { "Not taken:", err }, colours.red)
+    ui:notice("Answer", { "Not taken:", err }, "bad")
   else
     app.notice = who .. ": answered " .. q.choices[i]
   end
@@ -40,7 +40,7 @@ function M.screen(app, tid)
   local ui = app.ui
   local data, err = app:call(tid, "status", {}, remote_app.FAST)
   if not data then
-    return ui:notice("Recover", { err }, colours.red)
+    return ui:notice("Recover", { err }, "bad")
   end
   local st = remote_app.cleanStatus(data)
   if st.poseState ~= "unknown" then
@@ -53,7 +53,7 @@ function M.screen(app, tid)
   local seen, last = nil, "Drive it onto its dock."
   while true do
     ui:clear()
-    ui:header("Recover: " .. app:label(tid))
+    ui:header("Recover: " .. app:label(tid), "wait")
     ui:message({ "Pose lost. Drive with", "WASD, Space up, Shift down.", "On the dock: Enter.", seen or "", "> " .. last },
       nil, 2)
     ui:footer("Enter at dock  Tab back")

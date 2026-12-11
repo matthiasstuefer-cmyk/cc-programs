@@ -26,6 +26,8 @@ M.YIELD_EVENT = "state_stream_yield"
 -- A raw pull, so ctrl+T arrives as "terminate" and is raised as M.TERMINATED, which
 -- state.save/state.load raise again (never mistaken for a bad file).
 M.TERMINATED = "Terminated"
+local KEY_TYPES = { string = true, number = true, boolean = true }
+
 local function defaultYield()
   os.queueEvent(M.YIELD_EVENT)
   local ev = os.pullEventRaw(M.YIELD_EVENT)
@@ -60,7 +62,11 @@ local function number(n)
   return string.format("%.17g", n)
 end
 
+-- Keys as in walk(): string, number or boolean (the strict reader accepts nothing else).
 local function key(k, depth)
+  if not KEY_TYPES[type(k)] then
+    error("cannot save a key of type " .. type(k), 0)
+  end
   if type(k) == "string" and k:match("^[%a_][%w_]*$") and not KEYWORDS[k] then
     return k
   end
@@ -148,7 +154,7 @@ function M.write(handle, data, opts)
     section(path)
     for k, v in pairs(t) do
       local kt = type(k)
-      if kt ~= "string" and kt ~= "number" and kt ~= "boolean" then
+      if not KEY_TYPES[kt] then
         error("cannot save a key of type " .. kt, 0)
       end
       if type(v) == "table" and nodes(v, M.INLINE_NODES) > M.INLINE_NODES then
@@ -169,19 +175,171 @@ end
 
 local unserialize = textutils.unserialize or textutils.unserialise
 
--- The values of a line's comma-separated literals, parsed in an empty environment.
-local function parse(text)
-  local ok, t = pcall(unserialize, "{" .. text .. "}")
-  if not ok or type(t) ~= "table" then
+-- Strict rows are decoded by hand, accepting exactly what lit() writes: no spaces,
+-- double-quoted strings of printable ASCII with \ddd escapes, %.17g numbers, 0/0, 1/0 and
+-- -1/0, true and false, and tables {array part,name=value,[literal]=value}. Nothing in a
+-- row reaches a Lua parser, so no crafted row can extend or close a chunk.
+local SPECIAL_NUMBERS = { { "-1/0", -math.huge }, { "1/0", math.huge }, { "0/0", 0 / 0 } }
+local decodeValue
+
+local function decodeString(text, i)
+  local parts, j = {}, i + 1
+  while true do
+    local s, e = text:find('^[^%c"\\\128-\255]+', j)
+    if s then
+      parts[#parts + 1] = text:sub(s, e)
+      j = e + 1
+    end
+    local c = text:sub(j, j)
+    if c == '"' then
+      return true, table.concat(parts), j + 1
+    end
+    local code = c == "\\" and tonumber(text:match("^%d%d%d", j + 1))
+    if not code or code > 255 then
+      return false
+    end
+    parts[#parts + 1] = string.char(code)
+    j = j + 4
+  end
+end
+
+local function decodeNumber(text, i)
+  for _, special in ipairs(SPECIAL_NUMBERS) do
+    if text:sub(i, i + #special[1] - 1) == special[1] then
+      return true, special[2], i + #special[1]
+    end
+  end
+  local _, e = text:find("^%-?%d+", i)
+  if not e then
     return false
   end
-  return true, t[1], t[2]
+  local _, f = text:find("^%.%d+", e + 1)
+  e = f or e
+  _, f = text:find("^[eE][%+%-]?%d+", e + 1)
+  e = f or e
+  local n = tonumber(text:sub(i, e))
+  if not n then
+    return false
+  end
+  return true, n, e + 1
+end
+
+local function decodeTable(text, i, depth)
+  if depth > M.MAX_DEPTH then
+    return false
+  end
+  local t, n, keyed, j = {}, 0, false, i + 1
+  if text:sub(j, j) == "}" then
+    return true, t, j + 1
+  end
+  while true do
+    local ok, k, v
+    local name = text:match("^[%a_][%w_]*=", j)
+    if name then
+      k = name:sub(1, -2)
+      if KEYWORDS[k] then
+        return false
+      end
+      j = j + #name
+    elseif text:sub(j, j) == "[" then
+      ok, k, j = decodeValue(text, j + 1, depth)
+      if not ok or not KEY_TYPES[type(k)] or k ~= k or text:sub(j, j + 1) ~= "]=" then
+        return false
+      end
+      j = j + 2
+    end
+    ok, v, j = decodeValue(text, j, depth)
+    if not ok then
+      return false
+    end
+    if k == nil then
+      if keyed then
+        return false -- the writer emits the array part first
+      end
+      n = n + 1
+      k = n
+    else
+      keyed = true
+    end
+    if t[k] ~= nil then
+      return false
+    end
+    t[k] = v
+    local c = text:sub(j, j)
+    if c == "}" then
+      return true, t, j + 1
+    elseif c ~= "," then
+      return false
+    end
+    j = j + 1
+  end
+end
+
+function decodeValue(text, i, depth)
+  local c = text:sub(i, i)
+  if c == '"' then
+    return decodeString(text, i)
+  elseif c == "{" then
+    return decodeTable(text, i, depth + 1)
+  elseif text:sub(i, i + 3) == "true" then
+    return true, true, i + 4
+  elseif text:sub(i, i + 4) == "false" then
+    return true, false, i + 5
+  end
+  return decodeNumber(text, i)
+end
+
+-- Exactly width comma-separated literals and nothing after them.
+local function strictFields(text, width)
+  local values, j = {}, 1
+  for w = 1, width do
+    local ok
+    ok, values[w], j = decodeValue(text, j, 0)
+    if not ok then
+      return false
+    end
+    if w < width then
+      if text:sub(j, j) ~= "," then
+        return false
+      end
+      j = j + 1
+    end
+  end
+  if j <= #text then
+    return false
+  end
+  return true, values[1], values[2]
+end
+
+-- The values of a line's comma-separated literals, parsed in an empty environment.
+-- width (strict reads): exactly that many non-nil values and nothing else.
+local function parse(text, width)
+  if width then return strictFields(text, width) end
+  local ok, fields = pcall(unserialize, "{" .. text .. "}")
+  if not ok and fields == M.TERMINATED then error(fields, 0) end
+  if not ok or type(fields) ~= "table" then
+    return false
+  end
+  return true, fields[1], fields[2]
+end
+
+local function validPath(path)
+  local size, count = #path, 0
+  for index, key in pairs(path) do
+    if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > size or not KEY_TYPES[type(key)] then
+      return false
+    end
+    count = count + 1
+  end
+  return count == size and size <= M.MAX_DEPTH
 end
 
 -- Reads the lines after the header from an open handle (handle.readLine): the table, or
--- nil, err for a malformed or truncated file. opts.yield as for write.
+-- nil, err for a malformed or truncated file. opts.yield as for write. opts.strict
+-- requires writer-shaped rows and EOF after the end marker.
 function M.read(handle, opts)
   local yield = opts and opts.yield or defaultYield
+  local strict = opts and opts.strict
   local root = {}
   local cur, n = root, 0
   local line = handle.readLine()
@@ -191,8 +349,8 @@ function M.read(handle, opts)
     end
     n = n + 1
     if line:sub(1, 1) == "@" then
-      local ok, path = parse(line:sub(2))
-      if not ok or type(path) ~= "table" then
+      local ok, path = parse(line:sub(2), strict and 1)
+      if not ok or type(path) ~= "table" or (strict and not validPath(path)) then
         return nil, "bad section on line " .. (n + 1)
       end
       cur = root
@@ -205,8 +363,8 @@ function M.read(handle, opts)
         cur = cur[k]
       end
     else
-      local ok, k, v = parse(line)
-      if not ok or k == nil or k ~= k then
+      local ok, k, v = parse(line, strict and 2)
+      if not ok or k == nil or k ~= k or (strict and not KEY_TYPES[type(k)]) then
         return nil, "bad entry on line " .. (n + 1)
       end
       cur[k] = v
@@ -215,6 +373,9 @@ function M.read(handle, opts)
       yield()
     end
     line = handle.readLine()
+  end
+  if strict and handle.readLine() ~= nil then
+    return nil, "trailing content after state end marker"
   end
   return root
 end

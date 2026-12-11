@@ -12,10 +12,12 @@
 -- is downloaded before any is written, so a failed download leaves the old install as it was. Files a
 -- previous install of the package wrote but the new one no longer has are deleted; files nobody
 -- installed (config, saved data) are never touched. GitHub's raw files can lag a push by a few
--- minutes.
+-- minutes. A package may list `requires` (libraries) in the index: they are installed with it (all
+-- downloads first, then all writes), skipped when already installed at the published version, and
+-- `check` also names an outdated one. Libraries are not offered in the checklist.
 
-local BASE = "https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/" -- filled in by `npm run dist`
-local STATE_PATH = "/.install.dat" -- { version = 1, packages = { [name] = { files = { path, ... }, version } } }
+local BASE = "https://raw.githubusercontent.com/Shakpie/cc-programs/main/" -- filled in by `npm run dist`
+local STATE_PATH = "/.install.dat" -- { version = 1, packages = { [name] = { files = { path, ... }, version, requires = { name, ... }?, requiredBy = { name, ... }? } } }
 local CHECK_TIMEOUT = 3 -- seconds the startup check may hold a program up
 local STATE_VERSION = 1
 
@@ -110,6 +112,15 @@ local function check(names)
     if type(info) == "table" and info.version ~= nil and info.version ~= state.packages[name].version then
       print("Update available for " .. name .. ": run install " .. name)
     end
+    if type(info) == "table" and type(info.requires) == "table" then
+      for _, dep in ipairs(info.requires) do
+        local depInfo = index.packages[dep]
+        local have = state.packages[dep]
+        if type(depInfo) == "table" and depInfo.version ~= nil and (not have or have.version ~= depInfo.version) then
+          print("Update available for " .. dep .. ": run install " .. name)
+        end
+      end
+    end
   end
 end
 
@@ -132,7 +143,7 @@ end
 local function list(index, state)
   for _, name in ipairs(sortedNames(index.packages)) do
     local info = index.packages[name]
-    local mark = state.packages[name] and " (installed)" or ""
+    local mark = (state.packages[name] and " (installed)" or "") .. (info.library and " (library)" or "")
     print(name .. mark .. ": " .. tostring(info.description or ""))
   end
 end
@@ -140,7 +151,11 @@ end
 -- The checklist: returns the ticked package names, or nil when the player quits. Fits a pocket
 -- computer (26x20) and a turtle (39x13); the list scrolls when it is longer than the screen.
 local function choose(index, state)
-  local names = sortedNames(index.packages)
+  local names = {}
+  for _, name in ipairs(sortedNames(index.packages)) do
+    if not index.packages[name].library then names[#names + 1] = name end
+  end
+  if #names == 0 then return {} end
   local ticked = {}
   for _, name in ipairs(names) do ticked[name] = state.packages[name] ~= nil end
   local cursor, top = 1, 1
@@ -190,11 +205,49 @@ local function choose(index, state)
   end
 end
 
-local function install(index, state, name)
+local function packageInfo(index, name)
   local info = index.packages[name]
-  if type(info) ~= "table" or type(info.files) ~= "table" then
-    fail("No package " .. name .. ". Available: " .. table.concat(sortedNames(index.packages), ", "))
+  if type(info) ~= "table" or type(info.files) ~= "table" then return nil end
+  return info
+end
+
+-- Returns the packages needed for `names` in install order (dependencies first, each once), or nil
+-- and why. Unknown names and cycles are errors.
+local function closure(index, names)
+  local order, done, visiting = {}, {}, {}
+  local function visit(name, parent, trail)
+    local info = packageInfo(index, name)
+    if not info then
+      if parent then
+        return "Package " .. parent .. " requires " .. name .. ", which is not in the package index; nothing was changed"
+      end
+      return "No package " .. name .. ". Available: " .. table.concat(sortedNames(index.packages), ", ")
+    end
+    if done[name] then return end
+    if visiting[name] then
+      return "Dependency cycle: " .. table.concat(trail, " -> ") .. " -> " .. name .. "; nothing was changed"
+    end
+    visiting[name] = true
+    trail[#trail + 1] = name
+    for _, dep in ipairs(type(info.requires) == "table" and info.requires or {}) do
+      local why = visit(dep, name, trail)
+      if why then return why end
+    end
+    trail[#trail] = nil
+    visiting[name] = nil
+    done[name] = true
+    order[#order + 1] = name
   end
+  for _, name in ipairs(names) do
+    local why = visit(name, nil, {})
+    if why then return nil, why end
+  end
+  return order
+end
+
+-- Downloads every file of a package; nothing is written.
+local function fetch(index, name)
+  local info = index.packages[name]
   local downloads = {}
   for i, file in ipairs(info.files) do
     local path = safePath(file)
@@ -208,6 +261,35 @@ local function install(index, state, name)
     downloads[#downloads + 1] = { path = path, body = body }
   end
   print()
+  return downloads
+end
+
+-- True when `name` is installed here at the published version with all its files.
+local function current(state, name, info)
+  local have = state.packages[name]
+  if not have or have.version ~= info.version then return false end
+  for _, path in ipairs(have.files or {}) do
+    if not fs.exists(path) then return false end
+  end
+  return true
+end
+
+local function removeName(list, name)
+  local kept = {}
+  for _, entry in ipairs(list or {}) do
+    if entry ~= name then kept[#kept + 1] = entry end
+  end
+  return kept
+end
+
+local function addName(list, name)
+  local result = removeName(list, name)
+  result[#result + 1] = name
+  table.sort(result)
+  return result
+end
+
+local function apply(state, name, downloads, info)
   local keep = {}
   for _, download in ipairs(downloads) do
     writeFile(download.path, download.body)
@@ -222,9 +304,34 @@ local function install(index, state, name)
   end
   local files = {}
   for _, download in ipairs(downloads) do files[#files + 1] = download.path end
-  state.packages[name] = { files = files, version = info.version }
+  local record = { files = files, version = info.version, requiredBy = old and old.requiredBy }
+  if type(info.requires) == "table" and #info.requires > 0 then record.requires = { table.unpack(info.requires) } end
+  -- A dependency this package no longer asks for forgets it.
+  for _, dep in ipairs(old and old.requires or {}) do
+    local stillAsked = false
+    for _, now in ipairs(record.requires or {}) do
+      if now == dep then stillAsked = true end
+    end
+    if not stillAsked and state.packages[dep] then
+      local rest = removeName(state.packages[dep].requiredBy, name)
+      state.packages[dep].requiredBy = #rest > 0 and rest or nil
+    end
+  end
+  state.packages[name] = record
   saveState(state)
   print("Installed " .. name .. (info.note and (": " .. info.note) or ""))
+end
+
+-- Records which installed package asked for each library it requires.
+local function link(index, state, order)
+  for _, name in ipairs(order) do
+    local info = index.packages[name]
+    for _, dep in ipairs(type(info.requires) == "table" and info.requires or {}) do
+      local have = state.packages[dep]
+      if have then have.requiredBy = addName(have.requiredBy, name) end
+    end
+  end
+  saveState(state)
 end
 
 if args[1] == "check" then
@@ -253,10 +360,21 @@ elseif args[1] == "all" then
   names = sortedNames(index.packages)
 end
 
+local order, why = closure(index, names)
+if not order then fail(why) end
+local requested = {}
+for _, name in ipairs(names) do requested[name] = true end
+local plan = {}
+for _, name in ipairs(order) do
+  if requested[name] or not current(state, name, index.packages[name]) then plan[#plan + 1] = name end
+end
+
 -- Keep this installer current, so `install` works later without wget.
 local self = get("install.lua")
 if self then writeFile("install.lua", self) end
 
-for _, name in ipairs(names) do
-  install(index, state, name)
-end
+-- Every download comes before the first write.
+local downloads = {}
+for _, name in ipairs(plan) do downloads[name] = fetch(index, name) end
+for _, name in ipairs(plan) do apply(state, name, downloads[name], index.packages[name]) end
+link(index, state, order)

@@ -98,7 +98,7 @@ end
 function Rec:start()
   local data, err = self.app:call(self.tid, "rec_start", {}, remote_app.SLOW)
   if not data then
-    self.app.ui:notice("Record", { "Cannot record:", err }, colours.red)
+    self.app.ui:notice("Record", { "Cannot record:", err }, "bad")
     return false
   end
   self.s = blankState()
@@ -116,7 +116,7 @@ end
 -- A failed restart leaves the Record screen (self.quit).
 function Rec:lost()
   self.app.ui:notice("Record", { "The turtle restarted and lost the recording.",
-    "Places, patterns and jobs saved before are kept. Starting a new recording." }, colours.red)
+    "Places, patterns and jobs saved before are kept. Starting a new recording." }, "bad")
   if not self:start() then
     self.quit = true
   end
@@ -179,7 +179,7 @@ end
 function Rec:draw()
   local ui, s = self.app.ui, self.s
   ui:clear()
-  ui:header("Record: " .. self.app:label(self.tid))
+  ui:header("Record: " .. self.app:label(self.tid), "busy")
   local lines = {
     s.pose and ("Pose " .. remote_app.poseText(s.pose)) or "Pose: ?",
     "Place " .. (s.place or "-") .. "  Steps " .. #s.kinds,

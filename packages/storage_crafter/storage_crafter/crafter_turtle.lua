@@ -179,12 +179,14 @@ end
 -- caller keeps; `say` prints. At most MAX_SEEN_SENDERS ids are remembered, so a noisy network cannot
 -- grow it without bound. Returns true when it printed.
 M.MAX_SEEN_SENDERS = 64
+M.CONFIG_PATH = "/.storage_crafter.dat" -- the allow list's file: the one home of the path
 function M.noteDropped(seen, sender, say)
   if seen[sender] then return false end
   seen.count = (seen.count or 0) + 1
   if seen.count > M.MAX_SEEN_SENDERS then return false end
   seen[sender] = true
-  say("Ignoring computer " .. tostring(sender) .. ": not in the allow list. Is its wired modem switched on?")
+  say("Ignoring computer " .. tostring(sender) .. ": not in the allow list (" .. M.CONFIG_PATH
+    .. "). Is its wired modem switched on?")
   return true
 end
 

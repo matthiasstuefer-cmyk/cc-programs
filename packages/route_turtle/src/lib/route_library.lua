@@ -11,7 +11,7 @@ local route_cond = require("src.lib.route_cond")
 local route_util = require("src.lib.route_util")
 local route_shapes = require("src.lib.route_shapes")
 local route_inputs = require("src.lib.route_inputs")
-local state = require("src.lib.state")
+local state = require("turtle_lib.state")
 
 local M = {}
 M.VERSION = 1

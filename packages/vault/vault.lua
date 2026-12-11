@@ -18,16 +18,18 @@ local function installer(...)
   if fs.exists("/install.lua") then
     shell.run("/install.lua", ...)
   elseif ... ~= "check" then
-    print("No installer here; get it with: wget run https://raw.githubusercontent.com/matthiasstuefer-cmyk/cc-programs/main/install.lua")
+    print("No installer here; get it with: wget run https://raw.githubusercontent.com/Shakpie/cc-programs/main/install.lua")
   end
 end
 
 -- "vault install" writes a startup.lua that runs vault after every reboot. A startup.lua this
 -- program did not write (its first line is not the mark) is kept unless "install force" is given.
+-- The mark is vault.commands' (its `restart` command checks the same line); required only here so that
+-- `vault update` still works when the package is half installed.
 local STARTUP_FILE = "startup.lua"
-local STARTUP_MARK = "-- vault startup"
 
 local function installStartup(force)
+  local STARTUP_MARK = require("vault.commands").STARTUP_MARK
   if fs.exists(STARTUP_FILE) then
     local handle = fs.open(STARTUP_FILE, "r")
     local text = handle and handle.readAll() or ""

@@ -18,7 +18,9 @@ local route_libstore = require("src.lib.route_libstore")
 local route_results = require("src.lib.route_results")
 local route_util = require("src.lib.route_util")
 local route_recovery = require("src.lib.route_recovery")
-local state = require("src.lib.state")
+local route_steps = require("src.lib.route_steps")
+local route_supply = require("src.lib.route_supply")
+local state = require("turtle_lib.state")
 
 local M = {}
 M.MAP_FILE = "state/route/map.dat"
@@ -37,6 +39,8 @@ M.MAP_SAVE_SECS = 300
 -- recovery gives up: the pose becomes unknown and a re-zero at the dock works.
 M.ASK_TIMEOUT = 120
 M.WORK_EVENT = "route_work"
+M.RECOVER_RETRIES = 4 -- boot recovery attempts after a failed save
+M.RECOVER_RETRY_DELAY = 2 -- seconds between them
 M.REDRAW_EVENT = "route_redraw"
 M.ANSWER_EVENT = "route_answer"
 
@@ -55,8 +59,8 @@ local Service = {}
 Service.__index = Service
 
 -- deps: ep (route_proto endpoint), pose, map, lib, libDir, cfg, turtle, peripheral?,
--- redstone?, log (route_log), label?, paths? { job, results, map, action }, and for tests
--- sleep, now, queueEvent, pullEvent, startTimer, cancelTimer, fatal(err).
+-- redstone?, log (route_log), label?, paths? { job, results, map, action }, sleep? (default
+-- the global sleep), and for tests now, queueEvent, pullEvent, startTimer, cancelTimer, fatal(err).
 function M.new(deps)
   local paths = deps.paths or {}
   local self = setmetatable({
@@ -73,7 +77,9 @@ function M.new(deps)
     label = deps.label,
     paths = { job = paths.job or route_job.JOB_FILE, results = paths.results or route_results.PATH,
       map = paths.map or M.MAP_FILE, action = paths.action or route_recorder.ACTION_FILE },
-    sleep = deps.sleep,
+    sleep = deps.sleep or sleep,
+    restart = deps.restart, -- fn(): reboots the turtle (default os.reboot); the program also stops its presence
+    canRestart = deps.canRestart, -- fn() -> true when a reboot brings the service back (a startup file is ours)
     now = deps.now,
     queueEvent = deps.queueEvent or os.queueEvent,
     pullEvent = deps.pullEvent or os.pullEvent,
@@ -83,6 +89,8 @@ function M.new(deps)
     queue = { { kind = "boot" } },
     current = nil,
     abortFlag = false,
+    pauseFlag = false, -- a pause was asked for: the running job stops where it stands, state kept (route_job)
+    restartFlag = false, -- a restart was asked for: work() reboots at its next idle moment
     poseChecked = false,
     pendingResume = false,
     question = nil,
@@ -162,12 +170,13 @@ function Service:mapChanged()
   end
 end
 
--- "known" (recovered and confirmed), "pending" (recovery has not run yet) or "unknown".
+-- "known" (recovered and confirmed), "pending" (recovery has not run or its verdict is not
+-- saved yet: the journal is still pending) or "unknown".
 function Service:poseState()
   if not self.pose:known() then
     return "unknown"
   end
-  return self.poseChecked and "known" or "pending"
+  return self.poseChecked and not self.pose:hasPending() and "known" or "pending"
 end
 
 -- The saved job state, when a job was interrupted or stopped resumably.
@@ -186,7 +195,8 @@ function Service:jobSummary()
 end
 
 local function savedSummary(st)
-  return st and { id = type(st.id) == "string" and st.id or nil, name = st.job, step = isInt(st.path and st.path[1]) and st.path[1] or nil } or nil
+  return st and { id = type(st.id) == "string" and st.id or nil, name = st.job, step = isInt(st.path and st.path[1]) and st.path[1] or nil,
+    paused = st.paused == true or nil } or nil
 end
 
 -- The route_job/route_travel ctx for the current work.
@@ -196,7 +206,10 @@ function Service:jobCtx()
     log = self.log, redstone = self.redstone, peripheral = self.peripheral, sleep = self.sleep, now = self.now,
     pullEvent = self.pullEvent, startTimer = self.startTimer, cancelTimer = self.cancelTimer,
     abort = function()
-      return self.abortFlag
+      return self.abortFlag or self.pauseFlag -- a pause stops the job like an abort; route_job tells them apart
+    end,
+    pausing = function()
+      return self.pauseFlag and not self.abortFlag
     end,
     progress = function(i, msg, pose, path)
       self:progress(i, msg, pose, path)
@@ -255,6 +268,7 @@ function Service:finish(item, ok, f)
   end
   self.current = nil
   self.abortFlag = false -- an abort ends with its work, never reaching a later recording action
+  self.pauseFlag = false
   self:redraw()
 end
 
@@ -264,11 +278,25 @@ function Service:start(from, msg, item)
   item.from = from
   self.results:started(from, msg.id, item.id)
   self.current = { kind = item.kind, id = item.id, name = item.name, from = from, step = 0, text = "queued" }
-  self.abortFlag = false
+  self.abortFlag, self.pauseFlag = false, false
   self.queue[#self.queue + 1] = item
   self.queueEvent(M.WORK_EVENT)
   self:reply(from, msg, { jobId = item.id })
   self:redraw()
+end
+
+-- Why the saved job cannot resume yet, or nil: a moving job needs the dock and a confirmed pose
+-- (a stationary one needs neither). A job that does not prepare is left to route_job.resume to report.
+function Service:resumeBlock(saved)
+  local p = route_library.prepare(self.lib, saved.job, saved.inputs, self.cfg, self.pose:dock())
+  if p and p.stationary then
+    return nil
+  elseif not self.pose:dock() then
+    return "no_dock"
+  elseif self:poseState() ~= "known" then
+    return "unknown_pose"
+  end
+  return nil
 end
 
 function Service:recPending()
@@ -282,7 +310,9 @@ end
 
 -- Refusal reason when the turtle cannot take new work now, or nil.
 function Service:blocked()
-  if self.current then
+  if self.restartFlag then
+    return "restarting" -- a confirmed restart: nothing may start ahead of it
+  elseif self.current then
     return "busy", { job = self:jobSummary() }
   elseif self.recorder:active() or self:recPending() then
     return "recording"
@@ -294,7 +324,7 @@ local function resumeItem(self, st)
   local item = { kind = "job", resume = true, name = st.job, id = type(st.id) == "string" and st.id or ("resume-" .. string.format("%.0f", self:secs() * 1000)),
     from = isInt(st.startedBy) and st.startedBy or nil }
   self.current = { kind = "job", id = item.id, name = item.name, from = item.from, step = 0, text = "resuming" }
-  self.abortFlag = false
+  self.abortFlag, self.pauseFlag = false, false
   return item
 end
 
@@ -330,6 +360,10 @@ function H.run(self, from, msg)
   if msg.resume == true then
     if not saved or self.pendingResume then
       return refuse(self, from, msg, saved and "unknown_pose" or "no_saved_job")
+    end
+    local why = self:resumeBlock(saved)
+    if why then
+      return refuse(self, from, msg, why)
     end
     local item = resumeItem(self, saved)
     item.from = from
@@ -459,7 +493,9 @@ end
 route_recovery.install(Service, H, M, { refuse = refuse, resumeItem = resumeItem })
 
 local function recCommand(self, from, msg)
-  if self.current then
+  if self.restartFlag then
+    return refuse(self, from, msg, "restarting")
+  elseif self.current then
     return refuse(self, from, msg, "busy", { job = self:jobSummary() })
   end
   if msg.type ~= "rec_start" and not self.recorder:active() and not self:recPending() then
@@ -536,26 +572,61 @@ function Service:runHome(item)
   self:finish(item, ok, f)
 end
 
+-- Refuels from the turtle's inventory to cfg.fuelTarget (route_steps.refuelTo, no fuel place).
+-- What a saved job still needs is kept (route_supply.keepCaps); the result is not added to results.dat, so a
+-- stopped job's Last row stays.
+function Service:runRefuel(item)
+  local r = { ctx = self:jobCtx(), cfg = self.cfg, lib = self.lib }
+  local saved = self:savedJob()
+  local p = saved and route_library.prepare(self.lib, saved.job, saved.inputs, self.cfg, self.pose:dock())
+  if p then
+    r.steps = p.steps
+    r.keepCaps = function()
+      return route_supply.keepCaps(r)
+    end
+  end
+  local ok, f = route_steps.refuelTo(r, self:fuelTarget(), false)
+  self.current = nil
+  self.abortFlag, self.pauseFlag = false, false -- an abort of the refuel ends with it
+  self:redraw()
+  return ok, f
+end
+
 -- Boot: a saved stationary job resumes first (it needs no pose); then the pose is
 -- recovered; a saved moving job resumes once the pose is known, else after a re-zero.
 function Service:boot()
   local st = self:savedJob()
   local stationary = false
+  -- A paused job waits for a resume command, also after a reboot.
+  local paused = st ~= nil and st.paused == true
   if st then
     local p = route_library.prepare(self.lib, st.job, st.inputs, self.cfg, self.pose:dock())
     stationary = p and p.stationary or false
   end
   -- A run acked before a reboot that never started and left no job state: report it.
   self.results:reconcile(st and st.id, self:secs())
-  if st and stationary then
+  if st and stationary and not paused then
     self:runJob(resumeItem(self, st))
     st = nil
   end
-  self.pose:recover()
-  self.poseChecked = true
+  local _, detail = self.pose:recover()
+  -- A verdict that could not be saved leaves the journal pending: the pose is not settled.
+  -- Its save is retried (bounded; recover() keeps the verdict) in case the failure was a one-off.
+  local attempt = 0
+  while detail and detail.saveFailed and attempt < M.RECOVER_RETRIES do
+    attempt = attempt + 1
+    self.recoverRetry = attempt
+    self:redraw()
+    self.sleep(M.RECOVER_RETRY_DELAY)
+    _, detail = self.pose:recover()
+  end
+  self.recoverRetry = nil
+  local settled = not (detail and detail.saveFailed)
+  self.recoverSaveFailed = not settled or nil
+  self.poseChecked = settled
   self:redraw()
-  if st then
-    if self.pose:known() then
+  if st and not paused then
+    if settled and self.pose:known() then
       self:runJob(resumeItem(self, st))
     else
       self.pendingResume = true
@@ -597,6 +668,8 @@ function Service:runItem(item)
     self:runJob(item)
   elseif item.kind == "home" then
     self:runHome(item)
+  elseif item.kind == "refuel" then
+    self:runRefuel(item)
   elseif item.kind == "rec" then
     local data = self.recorder:handle(item.msg)
     self:saveMap(false)
@@ -618,6 +691,9 @@ function Service:work()
     local item = table.remove(self.queue, 1)
     if item then
       self:runWork(item)
+    elseif self.restartFlag then
+      self.restartFlag = false
+      self:reboot()
     else
       self.pullEvent(M.WORK_EVENT)
     end
@@ -644,6 +720,140 @@ function Service:serve()
   end
 end
 
+-- Commands (net_lib, route_commands) ----------------------------------------------------
+-- Each returns ok, text (the reply line, at most 64 bytes). None moves the turtle itself: they set a flag or
+-- queue work, and the work loop acts.
+
+M.FUEL_TARGET = 1000
+M.MAX_FUEL_TARGET = 100000
+
+-- The refuel command's target: cfg.fuelTarget, a whole number 0..MAX_FUEL_TARGET (else the default).
+function Service:fuelTarget()
+  local n = self.cfg.fuelTarget
+  if not (isInt(n) and n >= 0 and n <= M.MAX_FUEL_TARGET) then
+    return M.FUEL_TARGET
+  end
+  return n
+end
+
+-- Queues work started on the turtle itself (no pocket to ack): the turtle is busy at once.
+function Service:queueLocal(item)
+  item.id = "cmd-" .. string.format("%.0f", self:secs() * 1000)
+  self.current = { kind = item.kind, id = item.id, name = item.name, step = 0, text = "queued" }
+  self.abortFlag, self.pauseFlag = false, false
+  self.queue[#self.queue + 1] = item
+  self.queueEvent(M.WORK_EVENT)
+  self:redraw()
+end
+
+-- Text when new work cannot start now, or nil.
+function Service:busyText()
+  if self.question then
+    return "Answer the facing question first" -- opens during boot, so it is checked first
+  elseif not self.poseChecked then
+    return "Still starting up"
+  end
+  local reason = self:blocked()
+  if reason == "busy" then
+    return "Pause first"
+  elseif reason == "restarting" then
+    return "Restarting"
+  elseif reason then
+    return "Stop recording first"
+  end
+  return nil
+end
+
+function Service:pause()
+  local c = self.current
+  if c and c.kind == "job" and not self.abortFlag then
+    if self.pauseFlag then
+      return true, "Already pausing"
+    end
+    self.pauseFlag = true
+    self.queueEvent(route_job.PAUSE_EVENT) -- wakes an event-only wait at once
+    return true, "Pausing " .. text(c.name)
+  end
+  local saved = self:savedJob()
+  if not c and saved and saved.paused then
+    return false, "Already paused"
+  end
+  return false, "No job is running"
+end
+
+function Service:resume()
+  local busy = self:busyText()
+  if busy then
+    return false, busy == "Pause first" and "A job is running" or busy
+  end
+  local saved = self:savedJob()
+  if not saved then
+    return false, "No job to resume"
+  elseif self.pendingResume then
+    return false, "Waiting for the pose"
+  end
+  local why = self:resumeBlock(saved)
+  if why then
+    return false, why == "no_dock" and "No dock set up" or "Pose not known"
+  end
+  self.queue[#self.queue + 1] = resumeItem(self, saved)
+  self.queueEvent(M.WORK_EVENT)
+  self:redraw()
+  return true, "Resuming " .. text(saved.job)
+end
+
+function Service:goHome()
+  local busy = self:busyText()
+  if busy then
+    return false, busy
+  elseif not self.pose:dock() then
+    return false, "No dock set up"
+  elseif self:poseState() ~= "known" then
+    return false, "Pose not known"
+  end
+  self:queueLocal({ kind = "home", name = "home" })
+  return true, "Going home"
+end
+
+function Service:refuel()
+  local busy = self:busyText()
+  if busy then
+    return false, busy
+  end
+  local level, target = self.turtle.getFuelLevel(), self:fuelTarget()
+  if level == "unlimited" then
+    return true, "Fuel is unlimited"
+  elseif level >= target then
+    return true, "Fuel is already " .. level
+  end
+  self:queueLocal({ kind = "refuel", name = "refuel" })
+  return true, "Refuelling to " .. target
+end
+
+-- Asks for a reboot; work() does it when nothing is running. Refused while anything runs, and when a reboot
+-- would not bring the service back (no startup file of ours).
+function Service:requestRestart()
+  if self.canRestart and not self.canRestart() then
+    return false, "Run route_turtle install first"
+  end
+  local busy = self:busyText()
+  if busy then
+    return false, busy
+  end
+  self.restartFlag = true
+  self.queueEvent(M.WORK_EVENT)
+  return true, "Restarting"
+end
+
+function Service:reboot()
+  self:saveMap(true)
+  if self.restart then
+    self.restart()
+  elseif os.reboot then
+    os.reboot()
+  end
+end
+
 -- Dock setup from the turtle screen.
 function Service:setupDock(compass, landmarkDir, world)
   local ok, err = self.pose:setupDock(compass, landmarkDir, world)
@@ -656,6 +866,14 @@ function Service:setupDock(compass, landmarkDir, world)
   return ok, err
 end
 
+-- The turtle's fuel limit (a number, or "unlimited"), nil when the turtle cannot say.
+function Service:fuelLimit()
+  if type(self.turtle.getFuelLimit) == "function" then
+    return self.turtle.getFuelLimit()
+  end
+  return nil
+end
+
 -- What the turtle screen shows.
 function Service:view()
   local ps = self:poseState()
@@ -666,7 +884,8 @@ function Service:view()
     pose = pose, compass = pose and dock and route_pose.facingToCompass(dock.compass, pose.f) or nil,
     dock = dock, job = self:jobSummary(), last = self.results:newest(), recording = self.recorder:active(),
     question = self.question, saved = not self.current and savedSummary(self:savedJob()) or nil,
-    pendingResume = self.pendingResume, fuel = self.turtle.getFuelLevel(), mapCells = self.map:count(),
+    recoverRetry = self.recoverRetry, recoverSaveFailed = self.recoverSaveFailed,
+    pendingResume = self.pendingResume, fuel = self.turtle.getFuelLevel(), fuelLimit = self:fuelLimit(), mapCells = self.map:count(),
     mapFull = self.map:full(),
   }
 end

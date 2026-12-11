@@ -77,6 +77,8 @@ function M.valid(st, version)
     and (st.at == nil or validPose(st.at)) and (st.stopAt == nil or validPose(st.stopAt)) and (st.fingerprint == nil or type(st.fingerprint) == "string")
     and (st.take == nil or (type(st.take) == "table" and slotCounts(st.take.aside) and slotCounts(st.take.snap)))
     and (st.trip == nil or route_supply.validTrip(st.trip))
+    and (st.paused == nil or st.paused == true)
+    and (st.fresh == nil or st.fresh == "step" or st.fresh == "pattern")
 end
 
 -- True when every saved index exists, and every level above the last is a repeat with its

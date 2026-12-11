@@ -158,7 +158,7 @@ function M.runAt(app, tid, name, entry)
   end
   local saved, err = put(app, tid, "jobs", jobName, compose.runAt(opts))
   if not saved then
-    return ui:notice("Run at", { "Not saved:", err }, colours.red)
+    return ui:notice("Run at", { "Not saved:", err }, "bad")
   end
   local data, rerr = app:call(tid, "run", { job = jobName, inputs = runInputs })
   ui:notice("Run at", data and { "Saved " .. jobName .. " and started it." } or { "Saved " .. jobName .. ".", "Not started:", rerr })
@@ -440,7 +440,7 @@ function M.programs(app, tid)
     local names, info = app:libNames(tid, "jobs", fresh)
     fresh = false
     if not names then
-      return ui:notice("Programs", { info }, colours.red)
+      return ui:notice("Programs", { info }, "bad")
     end
     local items = {}
     for i, n in ipairs(names) do

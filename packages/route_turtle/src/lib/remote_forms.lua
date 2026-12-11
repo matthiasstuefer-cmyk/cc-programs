@@ -359,7 +359,7 @@ function M.runJob(app, tid, name)
   end
   local data, rerr = app:call(tid, "run", { job = name, inputs = values })
   if not data then
-    return app.ui:notice("Run " .. name, { "Not started:", rerr }, colours.red)
+    return app.ui:notice("Run " .. name, { "Not started:", rerr }, "bad")
   end
   app.ui:notice("Run " .. name, { "Started (" .. (remote_app.str(data.jobId) or "?") .. ").",
     "The Status screen shows its progress." })

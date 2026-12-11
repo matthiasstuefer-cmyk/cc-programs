@@ -19,7 +19,7 @@ local route_blueprint = require("src.lib.route_blueprint")
 local route_jobstate = require("src.lib.route_jobstate")
 local route_fuel = require("src.lib.route_fuel")
 local route_util = require("src.lib.route_util")
-local state = require("src.lib.state")
+local state = require("turtle_lib.state")
 
 local M = {}
 M.VERSION = route_library.VERSION
@@ -29,9 +29,12 @@ M.DEFAULTS = { patternRetries = 5, patternWait = 1, conditionPoll = 2, maxSucks 
 -- Failures that keep the job state so resume can continue once the cause is fixed.
 -- resume_blocked: a resume could not travel back to where the job stopped (detail says why).
 M.RESUMABLE = { inventory_full = true, target_full = true, unknown_pose = true, out_of_items = true,
-  shape_low_fuel = true, resume_blocked = true }
+  shape_low_fuel = true, resume_blocked = true, paused = true }
 -- Whoever sets ctx.abort should queue this event, so an event-only wait wakes at once.
 M.ABORT_EVENT = route_steps.ABORT_EVENT
+-- A pause is an abort that keeps the job: whoever sets ctx.pausing queues this event too (it is the abort
+-- event, so every wait that wakes for an abort wakes for a pause), and ctx.abort must also say true then.
+M.PAUSE_EVENT = route_steps.ABORT_EVENT
 -- Shortest condition poll: every polled wait and idle loop round really sleeps.
 M.MIN_CONDITION_POLL = 0.5
 
@@ -201,6 +204,11 @@ local function runShape(r, s, resume)
   return ok, res
 end
 
+-- True while a pause (not an abort) is what stops the job.
+local function pausing(r)
+  return type(r.ctx.pausing) == "function" and r.ctx.pausing() == true
+end
+
 local function runPattern(r, s, resume)
   local pat = r.lib.patterns[s.name]
   local first = resume and r.st.patternStep or 1
@@ -208,11 +216,17 @@ local function runPattern(r, s, resume)
     return fail("not_at_pattern_place")
   end
   for j = first, #pat.steps do
-    local again = resume and j == first and r.st.patternStep ~= nil
+    local again = resume and j == first and r.st.patternStep ~= nil and r.st.fresh ~= "pattern"
     if aborted(r) then
+      if pausing(r) and not again and j > 1 then
+        -- Paused before step j starts: the saved step j - 1 is finished. Resume starts step j fresh.
+        r.st.patternStep, r.st.at, r.st.before, r.st.take, r.st.logged = j, nil, nil, nil, nil
+        r.st.fresh = "pattern"
+      end
       return fail("aborted", { patternStep = j })
     end
     if not again then
+      r.st.fresh = nil
       r.st.patternStep, r.st.at, r.st.before, r.st.take, r.st.logged = j, r.ctx.pose:get(), nil, nil, nil
       local ok, f = save(r)
       if not ok then
@@ -409,6 +423,7 @@ local function enter(r, s, d, i)
   truncate(st, d)
   st.path[d] = i
   st.patternStep, st.before, st.take, st.logged, st.shape, st.at = nil, nil, nil, nil, nil, poseNow(r)
+  st.fresh = nil
   if s.k == "repeat" then
     st.rounds[d] = 0
     st.snaps[d] = { at = r.now(), blocks = route_cond.snapshotDirs(loopDirs(s), route_steps.baseEnv(r)) }
@@ -419,10 +434,22 @@ local function enter(r, s, d, i)
 end
 
 local function runStep(r, s, d, i, again)
+  if again and r.st.fresh == "step" and d == #r.st.path then
+    again = false -- paused before this step started: it begins afresh
+  end
   if not r.stationary and not r.ctx.pose:known() then
     return fail("unknown_pose")
   end
   if aborted(r) then
+    if pausing(r) and not again then
+      -- Paused before step i enters: the saved path still names the finished step i - 1 (or nothing).
+      -- Name step i and clear the finished step's fields; resume starts it fresh.
+      local st = r.st
+      truncate(st, d)
+      st.path[d] = i
+      st.patternStep, st.before, st.take, st.logged, st.shape, st.at = nil, nil, nil, nil, nil, nil
+      st.fresh = "step"
+    end
     return fail("aborted")
   end
   local ok, f
@@ -485,10 +512,14 @@ local function finish(r, ok, f)
   flushLog(r)
   if ok or not M.RESUMABLE[f.reason] then
     state.clear(r.file)
-  elseif not r.stationary and not r.st.trip and not r.st.stopAt and r.ctx.pose:known() then
-    -- Where the job stopped: a resume travels back here first (a trip resumes on its own).
-    r.st.stopAt = r.ctx.pose:get()
-    if not r.save() then
+  else
+    local dirty = f.reason == "paused" -- r.st.paused was set by pauseJob
+    if not r.stationary and not r.st.trip and not r.st.stopAt and r.ctx.pose:known() then
+      -- Where the job stopped: a resume travels back here first (a trip resumes on its own).
+      r.st.stopAt = r.ctx.pose:get()
+      dirty = true
+    end
+    if dirty and not r.save() then
       f.saveFailed = "job state"
     end
   end
@@ -515,6 +546,14 @@ local function divert(r, f, toFuel)
       f.refuel = rf.reason
     end
   end
+  return finish(r, false, f)
+end
+
+-- A pause: the job stays where it stands, its state kept with paused = true (saved by finish), so a
+-- reboot does not resume it by itself. The caller (the service) resumes it on a command.
+local function pauseJob(r, f)
+  r.st.paused = true
+  f.reason, f.paused = "paused", true
   return finish(r, false, f)
 end
 
@@ -581,6 +620,9 @@ local function drive(r, resuming)
   if r.ctx.noDivert then
     return finish(r, false, f) -- a recorded action fails where it stands (route_recorder)
   elseif f.reason == "aborted" then
+    if type(r.ctx.pausing) == "function" and r.ctx.pausing() then
+      return pauseJob(r, f)
+    end
     return divert(r, f, false)
   elseif f.reason == "low_fuel" then
     return divert(r, f, true)
@@ -687,7 +729,20 @@ function M.resume(ctx)
     state.clear(file)
     return fail("rejected", { detail = "saved step out of range" })
   end
-  return drive(newRun(ctx, p, st), true)
+  local r = newRun(ctx, p, st)
+  if st.paused and not p.stationary and not (ctx.pose and ctx.pose:known()) then
+    return fail("unknown_pose") -- still paused: nothing is changed on disk
+  end
+  if st.paused then
+    -- Running again: the state no longer says paused (a reboot from here on resumes it by itself).
+    st.paused = nil
+    local ok, f = save(r)
+    if not ok then
+      st.paused = true
+      return ok, f
+    end
+  end
+  return drive(r, true)
 end
 
 -- Discards the saved job state, e.g. a resumable job that cannot be continued.

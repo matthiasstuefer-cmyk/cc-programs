@@ -2,12 +2,13 @@
 -- Use it with: local jobs = require("storage_crafter.craft_jobs")
 -- It turns a craft plan into turtle batches, moves the items, tracks stock reservations, and runs each
 -- job as its own coroutine beside vault. Nothing runs while no job is queued or running.
--- ctx = { getIndex, rescan, terminalName, net, nextId, book, crafters, notify(text, color),
+-- ctx = { getIndex, rescan, terminalName, stations (api.stations, for station deliveries), net, nextId, book, crafters, notify(text, color),
 --         progress(text, fraction|nil), afterChange }
 -- ctx.afterChange reindexes before it refreshes the viewers, so a rescan right before it would be a second full scan.
--- A job is { player, key, amount, plan, held, deliver, onSuccess }; plan comes from storage_crafter.craft_planner.
+-- A job is { player, key, amount, plan, held, deliver, onSuccess, quiet, onDone, produced }; plan comes from storage_crafter.craft_planner.
 -- job.held is what the job still reserves (key -> count): the planner's stock reservation, lowered as
 -- the job moves those items into the turtle and raised by crafted intermediates later steps need.
+-- job.produced counts what the plan's last step made of job.key; runner.jobs holds the running jobs.
 -- The queue limit (MAX_QUEUE) counts queued jobs, not running ones.
 -- A terminate leaves whatever is in the turtle there; the next job's emptyTurtle recovers it.
 -- Jobs interleave at their yields, so each batch reads ctx.getIndex() fresh; a short push triggers one
@@ -27,7 +28,7 @@ M.IDLE_EVENT = "storage_craft_idle"
 M.FIRST_OUTPUT_SLOT = 10
 
 function M.new(ctx)
-  return { ctx = ctx, queue = {}, reservations = {}, running = {}, active = 0, wasBusy = false }
+  return { ctx = ctx, queue = {}, jobs = {}, reservations = {}, running = {}, active = 0, wasBusy = false }
 end
 
 function M.reserved(runner, key)
@@ -45,6 +46,20 @@ function M.idle(runner)
   return #runner.queue == 0 and runner.active == 0
 end
 
+-- True while crafting is paused (ctx.paused, optional): queued jobs wait, a running job finishes.
+local function paused(runner)
+  local fn = runner.ctx.paused
+  if fn == nil then return false end
+  local ok, answer = pcall(fn)
+  return ok and answer == true
+end
+
+-- Work that must finish before vault may stop or restart: a running job, or a queued one that is allowed to
+-- run (a paused queue only waits; it is dropped by a stop, like any queue that is not saved).
+function M.working(runner)
+  return runner.active > 0 or (#runner.queue > 0 and not paused(runner))
+end
+
 -- Changes what `job` holds of `key` by `delta` (never below 0) and the runner's total with it.
 local function hold(runner, job, key, delta)
   local have = job.held[key] or 0
@@ -55,19 +70,52 @@ local function hold(runner, job, key, delta)
 end
 
 -- deliver = true (a craft queued for a take that found too little stock) hands the result to the
--- terminal's output slots at the end; otherwise (an order) the result stays in storage.
+-- terminal's output slots at the end; deliver = { station = id } pushes it into that vault station
+-- instead (ctx.stations().pushTo); otherwise (an order) the result stays in storage.
 -- onSuccess (optional) runs when the job succeeded; its text result is added to the success notice.
+-- options (optional): quiet = true sends no notice for the job's success or failure (a stock keeper's restock);
+-- onDone(success, message) runs once after the job ended and released its reservations (inside pcall),
+-- also when the queue is failed for "No crafter online". It is not called when the program is terminated.
 -- A plan step marked `provisional` has a record made from a recipe viewer layout (craft_layout): its first
 -- batch is one craft, and that craft's reply fills in the output's stack size and the byproducts.
-function M.submit(runner, player, key, amount, plan, deliver, onSuccess)
+function M.submit(runner, player, key, amount, plan, deliver, onSuccess, options)
   if #runner.queue >= M.MAX_QUEUE then return false, "Crafter queue full" end
-  local job = { player = player, key = key, amount = amount, plan = plan, held = {}, deliver = deliver == true, onSuccess = onSuccess }
+  local job = { player = player, key = key, amount = amount, plan = plan, held = {}, deliver = (type(deliver) == "table" and type(deliver.station) == "number") and { station = deliver.station } or deliver == true,
+    onSuccess = onSuccess,
+    quiet = options ~= nil and options.quiet == true, onDone = options and options.onDone, produced = 0 }
   for reserveKey, count in pairs(plan.reserve or {}) do
     hold(runner, job, reserveKey, count)
   end
   runner.queue[#runner.queue + 1] = job
   os.queueEvent(M.WAKE_EVENT)
   return true
+end
+
+-- A bare item id (all variants, as a player's order names it) and its plain key (id@, as a stock restock
+-- names it) are the same item here; a variant key stays itself.
+local function sameItem(key)
+  local id, variant = storage.parseKey(key)
+  if variant == nil then return storage.plainKey(id) end
+  return key
+end
+
+-- What is still to be made of `key`, whoever queued it: the queued jobs' amounts plus the running jobs'
+-- amounts not yet produced. What a job produced is back in storage and counted there (crafter.fromTurtle).
+function M.pending(runner, key)
+  local want = sameItem(key)
+  local total = 0
+  for _, job in ipairs(runner.queue) do
+    if sameItem(job.key) == want then total = total + job.amount end
+  end
+  for job in pairs(runner.jobs) do
+    if sameItem(job.key) == want then total = total + math.max(0, job.amount - (job.produced or 0)) end
+  end
+  return total
+end
+
+-- Tells the job's onDone hook how it ended; a throwing hook must not break the runner.
+local function finish(job, success, message)
+  if job.onDone then pcall(job.onDone, success, message) end
 end
 
 -- Gives back everything the job still holds.
@@ -178,6 +226,7 @@ end
 -- The last step of a delivering job holds the product (up to job.amount) until the delivery take is done.
 local function holdProduced(runner, job, i, produced)
   local key = job.plan.steps[i].key
+  if i == #job.plan.steps and key == job.key then job.produced = (job.produced or 0) + produced end
   local need = laterDemand(job.plan.steps, i, key)
   if job.deliver and i == #job.plan.steps and key == job.key then need = need + job.amount end
   local want = math.min((job.held[key] or 0) + produced, need)
@@ -240,6 +289,31 @@ local function execute(runner, crafter, job)
   local others = math.max(0, M.reserved(runner, job.key) - (job.held[job.key] or 0))
   local allowed = math.min(job.amount, math.max(0, storage.count(index, job.key) - others))
   local moved, reason = 0, nil
+  local stationId = type(job.deliver) == "table" and job.deliver.station or nil
+  if stationId then
+    -- Release this job's own hold first: pushTo takes only unreserved stock.
+    hold(runner, job, job.key, -(job.held[job.key] or 0))
+    local stations = ctx.stations()
+    local station = stations.find(stationId)
+    local stationName = station and station.name or ("station " .. stationId)
+    local code
+    if stations.importsKey(stationId, job.key) then
+      -- Imports were switched on while the turtle crafted: the import tick would pull the push back.
+      reason = "That station imports this item"
+    elseif allowed > 0 then
+      moved, reason, code = stations.pushTo(stationId, job.key, allowed)
+      if code == "capacity" then reason = "station full" end
+    end
+    moved = moved or 0
+    local text = "Crafted " .. job.amount .. " " .. name .. ", " .. moved .. " sent to " .. stationName
+    if allowed > moved then
+      text = text .. ", " .. (allowed - moved) .. " in storage (" .. tostring(reason or "unknown") .. ")"
+    end
+    if allowed < job.amount then
+      text = text .. ", " .. (job.amount - allowed) .. " not delivered (not found in storage)"
+    end
+    return true, text
+  end
   if allowed > 0 then
     moved, reason = storage.take(index, job.key, allowed, ctx.terminalName, M.FIRST_OUTPUT_SLOT)
   end
@@ -260,6 +334,7 @@ end
 function M.runJob(runner, crafter, job)
   local ctx = runner.ctx
   job.held = job.held or {}
+  runner.jobs[job] = true
   runner.active = runner.active + 1
   crafter.busy = true
   local ok, success, message = pcall(execute, runner, crafter, job)
@@ -273,19 +348,23 @@ function M.runJob(runner, crafter, job)
 
   -- Clean up before anything a callback could throw.
   release(runner, job)
+  runner.jobs[job] = nil
   crafter.busy = false
   runner.active = runner.active - 1
   if terminated then error("Terminated", 0) end
 
-  if success then
-    if job.onSuccess then
-      local ranHook, extra = pcall(job.onSuccess)
-      if ranHook and type(extra) == "string" then message = message .. ", " .. extra end
-    end
-    pcall(ctx.notify, message)
-  else
-    pcall(ctx.notify, "Craft failed: " .. message, (_G.colors or {}).orange)
+  if success and job.onSuccess then
+    local ranHook, extra = pcall(job.onSuccess)
+    if ranHook and type(extra) == "string" then message = message .. ", " .. extra end
   end
+  if not job.quiet then
+    if success then
+      pcall(ctx.notify, message)
+    else
+      pcall(ctx.notify, "Craft failed: " .. message, (_G.colors or {}).orange)
+    end
+  end
+  finish(job, success, message)
   -- afterChange reindexes before it refreshes the viewers: no rescan of its own right before it.
   pcall(ctx.afterChange)
   return success, message
@@ -343,27 +422,30 @@ local function start(runner, crafter, job)
   prune(runner)
 end
 
--- Waits for storage_craft_wake and starts each queued job on a free online crafter in its own coroutine.
+-- Waits for storage_craft_wake and starts each queued job on a free online crafter in its own coroutine
+-- (none while ctx.paused() is true: queued jobs wait, and are not failed for a missing crafter, until a wake
+-- event arrives after the pause ended).
 -- Resumes those coroutines with every event. Raises "Terminated" on a terminate event.
 function M.loop(runner)
   local ctx = runner.ctx
   while true do
-    while #runner.queue > 0 do
+    while #runner.queue > 0 and not paused(runner) do
       local crafter = freeCrafter(ctx)
       if not crafter then break end
       runner.wasBusy = true
       start(runner, crafter, table.remove(runner.queue, 1))
     end
-    if #runner.queue > 0 and #runner.running == 0 and not anyUsable(ctx) then
+    if #runner.queue > 0 and #runner.running == 0 and not anyUsable(ctx) and not paused(runner) then
       -- Nothing could ever run these jobs: fail them instead of holding their stock.
       for _, job in ipairs(runner.queue) do
         release(runner, job)
-        ctx.notify("Craft failed: No crafter online", (_G.colors or {}).orange)
+        if not job.quiet then pcall(ctx.notify, "Craft failed: No crafter online", (_G.colors or {}).orange) end
+        finish(job, false, "No crafter online")
       end
       runner.queue = {}
       ctx.afterChange()
     end
-    if M.idle(runner) and runner.wasBusy then
+    if runner.wasBusy and not M.working(runner) then -- also when only a paused queue is left
       runner.wasBusy = false
       os.queueEvent(M.IDLE_EVENT)
     end

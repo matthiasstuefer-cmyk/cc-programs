@@ -28,13 +28,19 @@ local RECIPE_PREFIX = "@recipe:"
 local TEACH_VIEW = "@teach" -- the view key while teaching; "@" ids are never item ids, so never a folder
 local MIN_TEACH_SECONDS = 30
 local REDISCOVER_EVENT = "storage_crafter_rediscover"
+local PAUSE_EVENT = "storage_crafter_pause_changed" -- queued by a pause / resume command; the worker redraws the status
+-- A restock round (several targets in one tick) looks for a missing crafter once, not per target: a search
+-- asks every turtle and waits up to a second for each. Player clicks and peripheral events always search.
+local REDISCOVER_WINDOW_SECONDS = 5
 
 local M = {}
 
 -- crafters: list of crafting turtle peripheral names, empty = every turtle on the network.
+-- craftingPaused: true while the net_lib command pause_crafting is in force (saved by vault's api.saveSettings):
+-- queued crafts wait, a running one finishes.
 M.name = "crafting"
-M.defaults = { crafters = {}, teachTimeoutSeconds = 300 }
-M.events = { REDISCOVER_EVENT }
+M.defaults = { crafters = {}, teachTimeoutSeconds = 300, craftingPaused = false }
+M.events = { REDISCOVER_EVENT, PAUSE_EVENT }
 
 local api
 local book -- the taught recipes (storage_crafter.recipes)
@@ -45,6 +51,8 @@ local nextId
 local craftTypesOnline -- last state given to terminal.setCraftTypes (nil = never set)
 local rediscoverPending = false
 local rediscoverQueued = false
+local restockFailures = {} -- [key] = { message, at } of the last failed restock job, until the next restock reports it
+local searchFailedAt -- seconds when the last search found no crafter online
 local teach -- teaching state (storage_crafter.craft_teach)
 local ctx -- craft context shared by the job runner and teaching
 local rediscover
@@ -235,12 +243,26 @@ function rediscover()
   updateCraftTypes()
 end
 
--- True when a crafter is online; looks for one again first when none is.
-local function ensureCrafter()
-  if not anyCrafterOnline() then
-    rediscover()
+local function now()
+  return os.epoch("utc") / 1000
+end
+
+-- True when a crafter is online; looks for one again first when none is. `throttled` (the stock keeper)
+-- skips that search when one found nothing within REDISCOVER_WINDOW_SECONDS.
+local function ensureCrafter(throttled)
+  if anyCrafterOnline() then
+    return true
   end
-  return anyCrafterOnline()
+  if throttled and searchFailedAt and now() - searchFailedAt < REDISCOVER_WINDOW_SECONDS then
+    return false
+  end
+  rediscover()
+  if anyCrafterOnline() then
+    searchFailedAt = nil
+    return true
+  end
+  searchFailedAt = now()
+  return false
 end
 
 -- Teaching clicks. Every "@" key reaches here and is handled, or deliberately ignored. Only the
@@ -307,26 +329,48 @@ function M.menuClick(player, key, button, shift)
   return true
 end
 
--- Queues a craft of `amount` of `key`; `deliver` sends the result to the output slots (see craft_jobs).
+-- Queues a craft of `amount` of `key`; `deliver` (true or { station = id }) sends the result to the output
+-- slots or that vault station (see craft_jobs).
 -- Returns true when it was queued, else false, a short reason (nil when there is no recipe for the
 -- key) and, when the ingredients fall short, how many could be crafted instead; the caller decides how
--- to tell the player.
-local function queueCraft(player, key, amount, deliver)
+-- to tell the player. A queued craft returns true, nil, nil, the amount queued.
+-- options (optional, the stock keeper's restock): limit(free) -> free' narrows the usable stock;
+-- partial = true crafts what the stock covers when it falls short of `amount` (a whole number of crafts);
+-- submit = job options (quiet, onDone); throttled = see ensureCrafter; noRefresh = true leaves the
+-- viewers' refresh to the caller.
+local function queueCraft(player, key, amount, deliver, options)
+  options = options or {}
   if not recipes.get(book, key) then
     return false
   end
-  if not ensureCrafter() then
+  if not ensureCrafter(options.throttled) then
     return false, NO_CRAFTER
   end
   local free = jobs.freeStock(runner, api.getIndex())
+  if options.limit then
+    free = options.limit(free)
+  end
   local plan, failure = planner.plan(book, free, key, amount)
   if not plan then
-    return false, planner.describe(failure), planner.maxCraftable(book, free, key, amount)
+    local possible = planner.maxCraftable(book, free, key, amount)
+    if not options.partial then
+      return false, planner.describe(failure), possible
+    end
+    if possible < 1 then
+      return false, planner.describe(failure)
+    end
+    amount = possible
+    plan, failure = planner.plan(book, free, key, amount)
+    if not plan then
+      return false, planner.describe(failure)
+    end
   end
-  local ok, err = jobs.submit(runner, player, key, amount, plan, deliver)
-  api.refreshAll() -- also shows the new reservations
+  local ok, err = jobs.submit(runner, player, key, amount, plan, deliver, nil, options.submit)
+  if not options.noRefresh then
+    api.refreshAll() -- also shows the new reservations
+  end
   if ok then
-    return true
+    return true, nil, nil, amount
   end
   return false, tostring(err)
 end
@@ -347,17 +391,59 @@ end
 -- Hook of vault: the amount prompt asked for more than storage held. Crafts the missing part.
 -- Returns true only when that craft was queued; otherwise false and the short reason, which vault
 -- shows with its own "Only N available" (nothing is shown here, a second notice would replace it).
-function M.shortfall(player, key, missing)
+-- `opts` ({ station = id } for a station delivery, else nil) sends the finished craft to that station.
+function M.shortfall(player, key, missing, opts)
   if type(player) ~= "string" or type(key) ~= "string" or type(missing) ~= "number" or #key > storage.MAX_KEY
       or missing ~= math.floor(missing) or missing < 1 or missing > planner.MAX_AMOUNT then
     return false
   end
-  local ok, reason, possible = queueCraft(player, key, missing, true)
+  local ok, reason, possible = queueCraft(player, key, missing, opts and opts.station and { station = opts.station } or true)
   if ok then
     api.notify(string.format("Queued: craft %d %s", missing, shortName(key)), nil, "Crafting")
     return true
   end
   return false, reason, possible
+end
+
+-- Hook of vault's stock keeper (api.restock): quietly crafts up to `missing` more of `key` into storage,
+-- from stock beyond what `spare(plainKey)` allows to be used, minus what queued or running crafts (the
+-- keeper's or a player's) still have to make. Makes less than `missing` when the spare stock only covers
+-- part (a whole number of crafts). Does not refresh the viewers: the keeper does that once per tick.
+-- Returns the amount queued, or 0 and a short reason (none when there is no recipe or nothing to do).
+-- A restock job that failed later is reported once, by the next restock of the same key (within
+-- api.restockBackoffSeconds, vault's back-off for a failed item, and only while something is still missing).
+function M.restock(key, missing, spare)
+  if type(key) ~= "string" or type(missing) ~= "number" or #key > storage.MAX_KEY
+      or missing ~= math.floor(missing) or missing < 1 or missing > planner.MAX_AMOUNT or type(spare) ~= "function" then
+    return 0
+  end
+  local want = missing - jobs.pending(runner, key)
+  local remembered = restockFailures[key]
+  restockFailures[key] = nil
+  if want <= 0 then
+    return 0
+  end
+  if remembered and now() - remembered.at < api.restockBackoffSeconds then
+    return 0, remembered.message
+  end
+  local ok, reason, _, made = queueCraft(nil, key, want, false, {
+    throttled = true, partial = true, noRefresh = true,
+    limit = function(stock)
+      return function(plainKey)
+        return math.min(stock(plainKey), math.max(0, tonumber(spare(plainKey)) or 0))
+      end
+    end,
+    submit = {
+      quiet = true,
+      onDone = function(success, message)
+        restockFailures[key] = (not success) and { message = tostring(message), at = now() } or nil
+      end,
+    },
+  })
+  if ok then
+    return made
+  end
+  return 0, reason
 end
 
 -- Opens the Order box for a recipe: default one craft's output, or `outputCount` when given, or the most
@@ -481,8 +567,11 @@ function M.init(plusApi)
   if settings.teachTimeoutSeconds < MIN_TEACH_SECONDS then
     settings.teachTimeoutSeconds = MIN_TEACH_SECONDS
   end
+  settings.craftingPaused = settings.craftingPaused == true
+  api.setPresenceNote(settings.craftingPaused and "crafting paused" or nil)
   teach = teaching.new(settings.teachTimeoutSeconds)
   crafters, net, craftTypesOnline, rediscoverPending, rediscoverQueued = {}, nil, nil, false, false
+  restockFailures, searchFailedAt = {}, nil
 
   local warnings
   book, warnings = recipes.load(recipes.PATH)
@@ -502,8 +591,9 @@ function M.init(plusApi)
   end
   ctx = {
     getIndex = api.getIndex, rescan = api.rescan,
-    terminalName = api.terminalName, net = net, nextId = nextId, book = book, crafters = crafters,
+    terminalName = api.terminalName, stations = api.stations, net = net, nextId = nextId, book = book, crafters = crafters,
     notify = say, progress = api.progress,
+    paused = function() return api.settings.craftingPaused == true end,
     -- Also runs inside job coroutines, which must never talk to the turtles for discovery: ask
     -- the worker to do it.
     afterChange = function()
@@ -520,26 +610,17 @@ function M.init(plusApi)
   print("Crafters: " .. #crafters)
 end
 
--- Craft hints and craftable tiles, and the Teach tile when a crafter is online (not for remote viewers).
--- The tile is pinned to the top-right cell of one untitled group that holds every item; items flow around it,
--- so no row is lost. A pinned cell needs a groups table (setResults rejects column without one).
+-- Craft hints and craftable tiles in the main view.
 function M.entries(player, query, entries)
-  local extra = addCraftEntries(entries, query)
-  local groups
+  return addCraftEntries(entries, query)
+end
+
+-- The Teach tile when a crafter is online (not for remote viewers); vault places it top right.
+function M.tiles(player)
   if anyCrafterOnline() and not api.isRemote(player) then
-    groups = { { id = "items", title = "" } }
-    for _, entry in ipairs(entries) do
-      entry.group = "items"
-    end
-    if #entries >= storage.MAX_RESULTS then
-      entries[#entries] = nil
-    end
-    entries[#entries + 1] = {
-      name = "minecraft:crafting_table", key = TEACH_KEY, count = 0, label = "Teach recipe",
-      group = "items", column = 9, row = 1
-    }
+    return { { name = "minecraft:crafting_table", key = TEACH_KEY, label = "Teach recipe" } }
   end
-  return extra, groups
+  return {}
 end
 
 function M.render(player, viewKey)
@@ -555,7 +636,10 @@ function M.reserved(key)
 end
 
 function M.event(event, a, b, c, d, e, f, g)
-  if event == REDISCOVER_EVENT then
+  if event == PAUSE_EVENT then
+    api.updateStatus()
+    return true
+  elseif event == REDISCOVER_EVENT then
     rediscoverQueued = false
     rediscover()
     api.refreshAll()
@@ -594,10 +678,14 @@ function M.event(event, a, b, c, d, e, f, g)
 end
 
 function M.status()
-  if teach.teacher then
-    return { { text = teach.teacher .. " is teaching: deposits paused", color = colors.yellow } }
+  local lines = {}
+  if api.settings.craftingPaused then
+    lines[#lines + 1] = { text = "Crafting paused", color = colors.yellow }
   end
-  return {}
+  if teach.teacher then
+    lines[#lines + 1] = { text = teach.teacher .. " is teaching: deposits paused", color = colors.yellow }
+  end
+  return lines
 end
 
 function M.tick(now)
@@ -614,7 +702,32 @@ function M.task()
 end
 
 function M.busy()
-  return runner ~= nil and not jobs.idle(runner)
+  return runner ~= nil and jobs.working(runner)
+end
+
+-- net_lib commands (vault's `commands` hook). A handler only sets the setting, saves it and queues events;
+-- the job loop and the worker act on them. Both are always offered, and repeating one is harmless.
+local function setPaused(paused)
+  if api.settings.craftingPaused == paused then
+    return true, paused and "Already paused" or "Already running"
+  end
+  api.settings.craftingPaused = paused
+  local ok, why = api.saveSettings()
+  if not ok then
+    api.settings.craftingPaused = not paused
+    return false, "Could not save: " .. tostring(why)
+  end
+  os.queueEvent(jobs.WAKE_EVENT) -- the job loop looks at the queue again (resume starts the waiting crafts)
+  os.queueEvent(PAUSE_EVENT)
+  api.setPresenceNote(paused and "crafting paused" or nil)
+  return true, paused and "Crafting paused" or "Crafting resumed"
+end
+
+function M.commands()
+  return {
+    pause_crafting = { label = "Pause crafting", order = 1, run = function() return setPaused(true) end },
+    resume_crafting = { label = "Resume crafting", order = 2, run = function() return setPaused(false) end },
+  }
 end
 
 return M

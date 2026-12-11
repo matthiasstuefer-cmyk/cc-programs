@@ -1,5 +1,6 @@
 -- Route turtle shared helpers: value checks, item matching and the turtle functions per
--- step direction. No dependencies, so every route module can use it without cycles.
+-- step direction. Depends only on turtle_lib.util, so every route module can use it without cycles.
+local lib = require("turtle_lib.util")
 local M = {}
 
 -- Turtle functions and peripheral side per step direction.
@@ -16,8 +17,9 @@ for _, slot in ipairs(M.GRID_SLOTS) do
   M.IS_GRID[slot] = true
 end
 -- Dock-axis forward vector per facing (0..3 clockwise from the dock's forward): the
--- one source for every route module. The right vector of facing f is VEC[(f + 1) % 4].
-M.VEC = { [0] = { x = 0, z = -1 }, [1] = { x = 1, z = 0 }, [2] = { x = 0, z = 1 }, [3] = { x = -1, z = 0 } }
+-- one source for every route module (turtle_lib.util.VEC). The right vector of facing f is
+-- VEC[(f + 1) % 4].
+M.VEC = lib.VEC
 -- Stack size the route modules assume for one slot.
 M.STACK = 64
 -- Redstone sides.
@@ -86,25 +88,10 @@ function M.sortYielding(list, lt)
   return list
 end
 
-function M.copy(value)
-  if type(value) ~= "table" then
-    return value
-  end
-  local out = {}
-  for k, v in pairs(value) do
-    out[k] = M.copy(v)
-  end
-  return out
-end
-
-function M.isInt(v)
-  return type(v) == "number" and v == math.floor(v) and v - v == 0
-end
-
--- Same position and facing; false when either is missing.
-function M.samePose(a, b)
-  return a ~= nil and b ~= nil and a.x == b.x and a.y == b.y and a.z == b.z and a.f == b.f
-end
+-- Re-exported from turtle_lib.util: deep copy, integer check (no NaN/inf/float), same pose.
+M.copy = lib.copy
+M.isInt = lib.isInt
+M.samePose = lib.samePose
 
 -- The dock pose: where every job, home trip and re-zero starts from.
 M.HOME = { x = 0, y = 0, z = 0, f = 0 }

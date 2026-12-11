@@ -10,7 +10,7 @@
 -- copy is complete, so the map needs room twice: 350,413 / (2 x 148.8) = 1,177 cells.
 -- MAX_CAP rounds that down; every cap (config mapCap included) is clamped to it. A full
 -- map refuses new cells (mapFull in status).
-local state = require("src.lib.state")
+local state = require("turtle_lib.state")
 
 local M = {}
 M.VERSION = 1

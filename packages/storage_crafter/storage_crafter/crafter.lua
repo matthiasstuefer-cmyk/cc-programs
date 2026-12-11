@@ -207,14 +207,17 @@ function M.toTurtle(index, key, amount, turtleName, turtleSlot)
   return M.toTurtleMany(index, { { key = key, amount = amount, slot = turtleSlot } }, turtleName)[1]
 end
 
--- Pulls a turtle slot back into storage (all of it when `count` is nil). The index is stale afterwards.
+-- Pulls a turtle slot back into storage (all of it when `count` is nil). The slot lists of the index are
+-- stale afterwards; when `item` is given the per-variant totals (storage.count) include what came back, so
+-- a count taken right after a craft already sees its output.
 -- `item` ({ name, nbt }, optional) is what the slot holds: the chests are then tried in
 -- storage.chestsByRoom order (a partial stack of it, then free slots, then the rest) so a full chest costs
 -- no pull; without it they are tried in index order.
 function M.fromTurtle(index, turtleName, turtleSlot, count, item)
   local moved = 0
   local order = index.names
-  if type(item) == "table" and type(item.name) == "string" then
+  local known = type(item) == "table" and type(item.name) == "string"
+  if known then
     order = storage.chestsByRoom(index, item.name, item.nbt)
   end
   for _, chestName in ipairs(order) do
@@ -223,6 +226,7 @@ function M.fromTurtle(index, turtleName, turtleSlot, count, item)
     local n = chest.handle.pullItems(turtleName, turtleSlot, count and (count - moved) or nil)
     if type(n) == "number" and n > 0 then
       moved = moved + n
+      if known then storage.noteAdded(index, item, n) end
     end
   end
   return moved

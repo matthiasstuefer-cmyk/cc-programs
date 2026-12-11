@@ -1,8 +1,10 @@
 -- Journaled pose for the route turtle and GPS-free crash recovery.
--- Every move or turn saves a pending entry before the turtle acts and commits the new
--- pose after it, so a restart can decide what happened. The turtle never acts on a pose
--- it is not sure of: anything undecidable ends as "unknown" until re-zeroed at the dock.
-local state = require("src.lib.state")
+-- The generic journal (pending saved before a move or turn, committed after; a pending move
+-- decided by the fuel level) lives in turtle_lib.pose; this module adds the dock, the map
+-- fingerprints, GPS and the "ask the operator" fallback. The turtle never acts on a pose it is
+-- not sure of: anything undecidable ends as "unknown" until re-zeroed at the dock.
+local core = require("turtle_lib.pose")
+local state = require("turtle_lib.state")
 local route_util = require("src.lib.route_util")
 
 local M = {}
@@ -11,24 +13,15 @@ M.GPS_TIMEOUT = 2
 M.COMPASS = { "north", "east", "south", "west" }
 
 local COMPASS_INDEX = { north = 0, east = 1, south = 2, west = 3 }
-local VECTORS = route_util.VEC
-local MOVES = { forward = true, back = true, up = true, down = true }
-local TURNS = { turnLeft = true, turnRight = true }
 local LANDMARK_DIRS = { down = true, front = true }
 
-local Pose = {}
+-- Subclass of the core journal: every method not defined here is the core's.
+local Pose = setmetatable({}, { __index = core.Pose })
 Pose.__index = Pose
 
 local copy = route_util.copy
 local isInt = route_util.isInt
-
-local function validFacing(f)
-  return isInt(f) and f >= 0 and f <= 3
-end
-
-local function validPose(p)
-  return type(p) == "table" and isInt(p.x) and isInt(p.y) and isInt(p.z) and validFacing(p.f)
-end
+local validFacing = core.validFacing
 
 local function round(v)
   return math.floor(v + 0.5)
@@ -81,28 +74,7 @@ function M.worldToPose(dock, world)
   end
   return M.worldToDock(dock.compass, world.x - dock.world.x, world.y - dock.world.y, world.z - dock.world.z)
 end
-
--- Pose after op from pose p (pure).
-local function nextPose(p, op)
-  local n = { x = p.x, y = p.y, z = p.z, f = p.f }
-  if op == "forward" or op == "back" then
-    local v = VECTORS[p.f]
-    local sign = op == "back" and -1 or 1
-    n.x = p.x + v.x * sign
-    n.z = p.z + v.z * sign
-  elseif op == "up" then
-    n.y = p.y + 1
-  elseif op == "down" then
-    n.y = p.y - 1
-  elseif op == "turnRight" then
-    n.f = (p.f + 1) % 4
-  elseif op == "turnLeft" then
-    n.f = (p.f + 3) % 4
-  end
-  return n
-end
-
-M.nextPose = nextPose
+M.nextPose = core.nextPose
 
 local function samePos(a, b)
   return a.x == b.x and a.y == b.y and a.z == b.z
@@ -124,7 +96,8 @@ function M.migrate(data)
   if data.v ~= M.VERSION then
     return nil, "unsupported route pose version " .. tostring(data.v)
   end
-  local out = { v = M.VERSION, known = false }
+  -- A malformed pose or pending entry cannot be trusted: the pose becomes unknown.
+  local out = core.sanitize(data, M.VERSION)
   local dock = data.dock
   if type(dock) == "table" and COMPASS_INDEX[dock.compass] and type(dock.landmark) == "table"
     and LANDMARK_DIRS[dock.landmark.dir] and type(dock.landmark.name) == "string" then
@@ -134,18 +107,6 @@ function M.migrate(data)
     end
     if not validCell(dock.world) then
       out.dock.world = nil
-    end
-  end
-  -- A malformed pose or pending entry cannot be trusted: the pose becomes unknown.
-  if data.known == true and validPose(data.pose) then
-    local pending = data.pending
-    if pending == nil then
-      out.known = true
-      out.pose = copy(data.pose)
-    elseif type(pending) == "table" and (MOVES[pending.op] or TURNS[pending.op]) and validPose(pending.from) then
-      out.known = true
-      out.pose = copy(data.pose)
-      out.pending = copy(pending)
     end
   end
   return out
@@ -160,22 +121,7 @@ function M.open(path, deps)
   if not data then
     return nil, err
   end
-  return setmetatable({ path = path, deps = deps, data = data }, Pose)
-end
-
-function Pose:save()
-  return state.save(self.path, self.data)
-end
-
-function Pose:get()
-  if not self.data.known then
-    return nil
-  end
-  return copy(self.data.pose)
-end
-
-function Pose:known()
-  return self.data.known == true
+  return core.new(path, deps, data, Pose)
 end
 
 function Pose:dock()
@@ -195,102 +141,8 @@ function Pose:record()
   map:setSide(p.x, p.y, p.z, "down", inspectName(t.inspectDown))
 end
 
--- Saves pending, performs op, commits the new pose.
-function Pose:journal(op)
-  if not self.data.known then
-    return false, "unknown_pose"
-  end
-  if self.data.pending then
-    return false, "pending_recovery"
-  end
-  local t = self.deps.turtle
-  local from = copy(self.data.pose)
-  local pending = { op = op, from = from }
-  if MOVES[op] then
-    pending.fuelBefore = t.getFuelLevel()
-  end
-  self.data.pending = pending
-  if not self:save() then
-    self.data.pending = nil
-    return false, "save_failed"
-  end
-  local ok, reason = t[op]()
-  self.data.pending = nil
-  if not ok then
-    self:save()
-    return false, reason or (op .. "_failed")
-  end
-  self.data.pose = nextPose(from, op)
-  local saved = self:save()
-  self:record()
-  if not saved then
-    return false, "save_failed"
-  end
-  return true
-end
-
-function Pose:forward()
-  return self:journal("forward")
-end
-
-function Pose:back()
-  return self:journal("back")
-end
-
-function Pose:up()
-  return self:journal("up")
-end
-
-function Pose:down()
-  return self:journal("down")
-end
-
-function Pose:turnLeft()
-  return self:journal("turnLeft")
-end
-
-function Pose:turnRight()
-  return self:journal("turnRight")
-end
-
-function Pose:face(f)
-  if not validFacing(f) then
-    return false, "bad_facing"
-  end
-  if not self.data.known then
-    return false, "unknown_pose"
-  end
-  local diff = (f - self.data.pose.f) % 4
-  local op, n = "turnRight", diff
-  if diff == 3 then
-    op, n = "turnLeft", 1
-  end
-  for _ = 1, n do
-    local ok, reason = self:journal(op)
-    if not ok then
-      return false, reason
-    end
-  end
-  return true
-end
-
--- Commits a decided pose and clears pending.
-function Pose:settle(pose, result, source)
-  self.data.known = true
-  self.data.pose = pose
-  self.data.pending = nil
-  local saved = self:save()
-  self:record()
-  return result, { pose = copy(pose), source = source, saveFailed = not saved or nil }
-end
-
-function Pose:giveUp(source)
-  self.data.known = false
-  self.data.pose = nil
-  self.data.pending = nil
-  self:save()
-  return "unknown", { source = source }
-end
+-- Core hook: every committed pose is recorded in the map.
+Pose.onCommit = Pose.record
 
 -- GPS position in dock-relative axes, or nil. Only usable with an origin recorded at setup.
 function Pose:gpsCell()
@@ -330,20 +182,10 @@ local function compareCell(fp, seen)
   return all and "match" or "unsure"
 end
 
-function Pose:recoverMove(pending)
+-- Core hook, after the fuel rule: the map fingerprint, then GPS. Returns the verdict and
+-- its source.
+function Pose:moveEvidence(pending, from, to)
   local t, map = self.deps.turtle, self.deps.map
-  local from = pending.from
-  local to = nextPose(from, pending.op)
-
-  local fuel = t.getFuelLevel()
-  if type(fuel) == "number" and type(pending.fuelBefore) == "number" then
-    if fuel == pending.fuelBefore - 1 then
-      return self:settle(to, "moved", "fuel")
-    elseif fuel == pending.fuelBefore then
-      return self:settle(copy(from), "not_moved", "fuel")
-    end
-  end
-
   -- Facing is unchanged by a move, so the front side is at from.f in either cell.
   if map then
     local seen = {
@@ -354,30 +196,29 @@ function Pose:recoverMove(pending)
     local atFrom = compareCell(map:fingerprint(from.x, from.y, from.z), seen)
     local atTo = compareCell(map:fingerprint(to.x, to.y, to.z), seen)
     if atTo == "match" and atFrom == "contradict" then
-      return self:settle(to, "moved", "fingerprint")
+      return "moved", "fingerprint"
     elseif atFrom == "match" and atTo == "contradict" then
-      return self:settle(copy(from), "not_moved", "fingerprint")
+      return "not_moved", "fingerprint"
     end
   end
 
   local cell = self:gpsCell()
   if cell then
     if samePos(cell, to) then
-      return self:settle(to, "moved", "gps")
+      return "moved", "gps"
     elseif samePos(cell, from) then
-      return self:settle(copy(from), "not_moved", "gps")
+      return "not_moved", "gps"
     end
   end
-
-  -- The remedy for an unknown cell is driving back to the dock and re-zeroing.
-  ask(self, { kind = "unknown_pose" })
-  return self:giveUp("ask")
+  return nil
 end
 
-function Pose:recoverTurn(pending)
+-- Core hook: spin in place and compare with the map fingerprint. Nil when the fingerprint
+-- cannot decide (undecided then asks).
+function Pose:turnEvidence(pending)
   local t, map = self.deps.turtle, self.deps.map
   local from = pending.from
-  local target = nextPose(from, pending.op)
+  local target = M.nextPose(from, pending.op)
   local fp = map and map:fingerprint(from.x, from.y, from.z)
 
   if fp and fp[1] and fp[2] and fp[3] and fp[4] then
@@ -417,8 +258,18 @@ function Pose:recoverTurn(pending)
       end
     end
   end
+  return nil
+end
 
+-- Core hook: nothing decided the pose, so ask the operator (a move: the remedy is driving
+-- back to the dock and re-zeroing; a turn: which way the turtle faces).
+function Pose:undecided(kind, pending)
+  if kind == "move" then
+    ask(self, { kind = "unknown_pose" })
+    return self:giveUp("ask")
+  end
   -- GPS cannot tell facing without moving, so an unclear turn asks.
+  local from = pending.from
   local dock = self.data.dock
   if dock then
     local answer = ask(self, { kind = "facing", choices = copy(M.COMPASS) })
@@ -429,27 +280,6 @@ function Pose:recoverTurn(pending)
     end
   end
   return self:giveUp("ask")
-end
-
--- Decides an interrupted operation. Returns "ok" | "moved" | "not_moved" | "turned" |
--- "not_turned" | "unknown", detail.
-function Pose:recover()
-  local pending = self.data.pending
-  if not pending then
-    if self.data.known then
-      return "ok", { pose = copy(self.data.pose) }
-    end
-    return "unknown", {}
-  end
-  -- Invariant: drain the turtle command queue before reading any evidence. A terminated
-  -- turtle.forward/turn leaves its command queued and it still runs on a later tick, while
-  -- getFuelLevel answers at once; detect is itself queued and waits for its response, so
-  -- every earlier command has finished when it returns (inferred from CC:Tweaked's design).
-  self.deps.turtle.detect()
-  if MOVES[pending.op] then
-    return self:recoverMove(pending)
-  end
-  return self:recoverTurn(pending)
 end
 
 local function inspectLandmark(t, dir)

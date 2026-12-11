@@ -5,9 +5,14 @@
 --   { output = { key, name, nbt?, count, maxCount }, grid = { [cell 1..9] = key },
 --     byproducts = { key... }, taughtBy, taughtAt, recipeId? }
 -- Keys are opaque strings here (item id, optionally "@" plus an nbt hash); only their type and length are checked.
--- A file that cannot be read safely (garbage, or a newer version) gives an empty read-only book, so
--- saving can never overwrite recipes this code does not understand.
+-- A garbled or missing file falls back to its .bak (vault's save_file.read; a warning says so, and the next
+-- save replaces the garbled file and keeps that .bak). A file that cannot be read safely (garbage with no
+-- usable .bak, or a newer version) gives an empty read-only book, so saving can never overwrite recipes
+-- this code does not understand.
 local storage = require("cc_storage_terminal.storage_index")
+-- The atomic write lives in the vault package: recipes run on the storage computer, which has vault
+-- (the crafting turtle never loads this module).
+local saveFile = require("vault.save_file")
 
 local M = {}
 
@@ -93,42 +98,48 @@ function M.validRecord(key, record)
 end
 
 -- Returns book, warnings. Never raises on bad file content.
+-- Reads through vault's save_file.read: a garbled or missing file falls back to path.bak (a warning says
+-- so, and the next save replaces the garbled file while keeping that backup); a newer file never does.
 function M.load(path)
   path = path or M.PATH
   local warnings = {}
-  if not fs.exists(path) then
-    local recovered
-    for _, suffix in ipairs({ ".bak", ".tmp" }) do
-      if fs.exists(path .. suffix) then
-        recovered = path .. suffix
-        break
-      end
+  local function usable(text)
+    local ok, value = pcall(textutils.unserialize, text)
+    -- A newer file counts as usable whatever its shape: it is the read-only case, never passed over
+    -- for an older backup.
+    if ok and type(value) == "table" and (type(value.recipes) == "table" or saveFile.isNewer(value, M.VERSION)) then
+      return value
     end
-    if not recovered then
-      return newBook(false), warnings
+    return nil
+  end
+  local data, info = saveFile.read(path, usable)
+  local mainBad
+  if data == nil and info == nil then
+    -- Neither the file nor its backup: a leftover path.tmp (a save that died before its move) still holds
+    -- the last verified write.
+    data, info = saveFile.read(path .. ".tmp", usable)
+    if data ~= nil then
+      path = path .. ".tmp"
+      warnings[#warnings + 1] = "recovered recipes from " .. path
     end
-    warnings[#warnings + 1] = "recovered recipes from " .. recovered
-    path = recovered
+  elseif data ~= nil and info.backup then
+    mainBad = info.mainBad
+    path = info.source
+    warnings[#warnings + 1] = "recovered recipes from " .. info.source
   end
-  local text
-  local handle = fs.open(path, "r")
-  if handle then
-    text = handle.readAll()
-    handle.close()
+  if data == nil and info == nil then
+    return newBook(false), warnings
   end
-  local ok, data = false, nil
-  if text then
-    ok, data = pcall(textutils.unserialize, text)
-  end
-  if not ok or type(data) ~= "table" then
-    warnings[#warnings + 1] = "recipe file is unreadable: " .. path
+  if data == nil then
+    warnings[#warnings + 1] = "recipe file is unreadable: " .. info.source
     return newBook(true), warnings
   end
-  if data.version ~= M.VERSION or type(data.recipes) ~= "table" then
+  if data.version ~= M.VERSION then
     warnings[#warnings + 1] = "recipe file has unknown version " .. tostring(data.version) .. ": " .. path
     return newBook(true), warnings
   end
   local book = newBook(false)
+  book.mainBad = mainBad
   local keys = {}
   for key in pairs(data.recipes) do
     keys[#keys + 1] = tostring(key)
@@ -151,45 +162,12 @@ function M.save(book, path)
   if book.readOnly then
     return false, M.READ_ONLY_ERROR
   end
-  path = path or M.PATH
-  local tmp = path .. ".tmp"
-  local bak = path .. ".bak"
-  local text = textutils.serialize({ version = M.VERSION, recipes = book.recipes })
-  local handle, reason = fs.open(tmp, "w")
-  if not handle then
-    return false, "cannot write " .. path .. ": " .. tostring(reason)
+  local ok, err = saveFile.save(path or M.PATH, textutils.serialize({ version = M.VERSION, recipes = book.recipes }),
+    { replaceBad = book.mainBad })
+  if ok then
+    book.mainBad = nil
   end
-  handle.write(text)
-  handle.close()
-  local check = fs.open(tmp, "r")
-  local written = check and check.readAll()
-  if check then
-    check.close()
-  end
-  if written ~= text then
-    pcall(fs.delete, tmp)
-    return false, "cannot write " .. path .. ": verify failed"
-  end
-  local ok, err = pcall(function()
-    if fs.exists(path) then
-      if fs.exists(bak) then
-        fs.delete(bak)
-      end
-      fs.move(path, bak)
-    end
-    fs.move(tmp, path)
-  end)
-  if not ok then
-    -- Put the old file back if it was moved aside; the tmp copy stays as a recovery source.
-    pcall(function()
-      if not fs.exists(path) and fs.exists(bak) then
-        fs.move(bak, path)
-      end
-    end)
-    return false, "cannot write " .. path .. ": " .. tostring(err)
-  end
-  pcall(fs.delete, bak)
-  return true
+  return ok, err
 end
 
 -- Finds the record stored under `key`. A plain-stack key ("name@") with no record of its own finds
