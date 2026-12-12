@@ -1318,6 +1318,51 @@ local function main()
     end)
   end
 
+  -- What the stations (and other extensions) still want from storage, summed; see api.demand below.
+  local function demandTotals()
+    local total = {}
+    for _, answer in ipairs(each("demand")) do
+      if type(answer[1]) == "table" then
+        for key, amount in pairs(answer[1]) do
+          if stationsStore.isPlainKey(key) and type(amount) == "number" and amount > 0 and amount < math.huge then
+            local whole = math.floor(amount) -- whole items only: a fraction never reaches restock
+            if whole >= 1 then
+              total[key] = math.min(DEMAND_MAX, (total[key] or 0) + whole)
+            end
+          end
+        end
+      end
+    end
+    return total
+  end
+
+  -- The spare function handed to extensions' restock hooks: spare(key) minus what the stations are still
+  -- owed of it, so a restock never eats stock a station is waiting for. api.spare itself stays without the
+  -- demand: the stations divide the spare stock with it, and their own demand must not count against them.
+  -- Demand is asked once per restock call, at the first spare lookup.
+  local function restockSpareFn()
+    local owed
+    return function(plainKey)
+      local count = safeSpare(plainKey)
+      if count == 0 then return 0 end
+      if owed == nil then
+        local ok, total = pcall(demandTotals)
+        if not ok then
+          -- A terminate is the program's, not a failure; any other error fails closed: nothing is spare.
+          if tostring(total):match("Terminated$") then
+            error(total, 0)
+          end
+          print("Station demand failed: " .. tostring(total))
+          owed = false
+        else
+          owed = total
+        end
+      end
+      if owed == false then return 0 end
+      return math.max(0, count - (owed[plainKey] or 0))
+    end
+  end
+
   local api = {
     getIndex = function() return index end,
     -- A short note (or nil) shown after the label in the presence text; the state stays ok and the code
@@ -1368,9 +1413,10 @@ local function main()
     -- returns the first amount made (> 0), else 0 and the first reason an extension gave.
     restock = function(key, missing)
       local reason
+      local restockSpare = restockSpareFn()
       for _, ext in ipairs(exts) do
         if ext ~= stockExt then
-          local made, why = callExt(ext, "restock", key, missing, safeSpare)
+          local made, why = callExt(ext, "restock", key, missing, restockSpare)
           if type(made) == "number" and made > 0 then
             return made
           end
@@ -1389,22 +1435,7 @@ local function main()
     -- storage.MAX_KEY long) and an amount that is not a
     -- positive finite number are ignored; each amount is floored to whole items (below 1: dropped); each sum is
     -- capped at DEMAND_MAX.
-    demand = function()
-      local total = {}
-      for _, answer in ipairs(each("demand")) do
-        if type(answer[1]) == "table" then
-          for key, amount in pairs(answer[1]) do
-            if stationsStore.isPlainKey(key) and type(amount) == "number" and amount > 0 and amount < math.huge then
-              local whole = math.floor(amount) -- whole items only: a fraction never reaches restock
-              if whole >= 1 then
-                total[key] = math.min(DEMAND_MAX, (total[key] or 0) + whole)
-              end
-            end
-          end
-        end
-      end
-      return total
-    end,
+    demand = demandTotals,
     -- How many changes vault itself has made to the chests (every afterChange): lets an extension tell its
     -- own moves from other changes between two looks.
     changeCount = function() return changes end,

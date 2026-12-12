@@ -277,7 +277,7 @@
     "vault": {
       "description": "storage program for the CC Storage Terminal mod",
       "note": "run vault",
-      "version": "571b0243e49c",
+      "version": "5ca987518132",
       "files": [
         "vault.lua",
         "vault/commands.lua",

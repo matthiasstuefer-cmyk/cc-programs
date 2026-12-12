@@ -13,7 +13,7 @@
 -- Targets are shared by every player and saved by vault.stock_targets.
 -- Station demand (api.demand: what the stations want from storage) counts towards the amount to keep: an
 -- item's effective target is its stock target plus that demand, recomputed on every tick, render and status
--- pass and never saved; a demand-only item is restocked too. `spare` still holds back only the saved targets.
+-- pass and never saved; a demand-only item is restocked too. The keeper's `spare` holds back only the saved targets; vault's restock spare (what a restock hook receives) also subtracts the demand.
 local storage = require("cc_storage_terminal.storage_index")
 local targets = require("vault.stock_targets")
 local keeperLib = require("vault.stock_keeper")
